@@ -1,14 +1,14 @@
-"""RTX 4060 CUDA Audio-to-MIDI Transcription Engines (Transkun v2, ByteDance, Ensemble, Multi-Stem)."""
+"""Audio-to-MIDI AI Transcription Engines (NVIDIA/AMD GPU, Integrated GPU, CPU Auto Mode)."""
 
 from __future__ import annotations
 
-import gc
 import os
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 from .postprocess import (
     NoteEvent,
     PedalEvent,
@@ -29,38 +29,31 @@ YOURMT3_CKPT = os.path.join(
 )
 
 
-def _pick_device(requested: str) -> str:
-    import torch
-
-    if requested == "cuda" and torch.cuda.is_available():
-        return "cuda"
-    return "cpu"
+def _pick_device(requested: str):
+    return resolve_compute_profile(requested)["torch_device"]
 
 
-def _clear_cuda(dev: str) -> None:
-    gc.collect()
-    if dev == "cuda":
-        import torch
-
-        torch.cuda.empty_cache()
+def _clear_cuda(dev) -> None:
+    clear_accelerator_cache(str(dev))
 
 
 def transcribe_transkun_v2(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
     stem_name: str = "Grand Piano",
     program: int = 0,
     channel: int = 0,
     is_piano: bool = True,
 ) -> StemTranscription:
-    """Transcribe polyphonic audio using Transkun v2 Semi-CRF Transformer on CUDA."""
+    """Transcribe polyphonic audio using Transkun v2 Semi-CRF Transformer (GPU/iGPU/CPU)."""
     import moduleconf
     import soxr
     import torch
     import transkun
 
-    use_dev = _pick_device(device)
+    profile = resolve_compute_profile(device)
+    use_dev = profile["torch_device"]
     pkg_dir = os.path.dirname(transkun.__file__)
     weight_path = os.path.join(pkg_dir, "pretrained", "2.0.pt")
     conf_path = os.path.join(pkg_dir, "pretrained", "2.0.conf")
@@ -69,8 +62,8 @@ def transcribe_transkun_v2(
     TransKunCls = conf_mgr["Model"].module.TransKun
     conf = conf_mgr["Model"].config
 
-    checkpoint = torch.load(weight_path, map_location=use_dev, weights_only=False)
-    model = TransKunCls(conf=conf).to(use_dev)
+    checkpoint = torch.load(weight_path, map_location="cpu", weights_only=False)
+    model = TransKunCls(conf=conf)
     state_key = "best_state_dict" if "best_state_dict" in checkpoint else "state_dict"
     model.load_state_dict(checkpoint[state_key], strict=False)
     model.eval()
@@ -86,9 +79,23 @@ def transcribe_transkun_v2(
         gain = min(10.0, 0.60 / peak)
         audio_in = audio_in * np.float32(gain)
 
-    with torch.no_grad():
-        x = torch.from_numpy(np.ascontiguousarray(audio_in)).to(use_dev)
-        notes_est = model.transcribe(x, discardSecondHalf=False)
+    audio_contig = np.ascontiguousarray(audio_in)
+    try:
+        model.to(use_dev)
+        with torch.no_grad():
+            x = torch.from_numpy(audio_contig).to(use_dev)
+            notes_est = model.transcribe(x, discardSecondHalf=False)
+            del x
+    except Exception:
+        if use_dev != "cpu":
+            model.to("cpu")
+            clear_accelerator_cache(profile["backend"])
+            with torch.no_grad():
+                x = torch.from_numpy(audio_contig)
+                notes_est = model.transcribe(x, discardSecondHalf=False)
+                del x
+        else:
+            raise
 
     notes: List[NoteEvent] = []
     pedals: List[PedalEvent] = []
@@ -110,8 +117,8 @@ def transcribe_transkun_v2(
             pedals.append(PedalEvent(time=float(ev.end), cc=cc, value=0))
 
     model.to("cpu")
-    del model, checkpoint, x
-    _clear_cuda(use_dev)
+    del model, checkpoint
+    clear_accelerator_cache(profile["backend"])
 
     return StemTranscription(
         name=stem_name,
@@ -126,24 +133,33 @@ def transcribe_transkun_v2(
 def transcribe_bytedance(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
 ) -> StemTranscription:
-    """Transcribe piano audio using ByteDance High-Resolution Piano Transcription CRNN on CUDA."""
+    """Transcribe piano audio using ByteDance High-Resolution Piano Transcription CRNN."""
     import soxr
     from piano_transcription_inference import PianoTranscription
 
     if not os.path.isfile(BYTEDANCE_CKPT):
         raise FileNotFoundError(f"ByteDance checkpoint missing: {BYTEDANCE_CKPT}")
 
-    use_dev = _pick_device(device)
+    profile = resolve_compute_profile(device)
+    bd_dev = "cuda" if profile["backend"] in ("cuda", "rocm") else "cpu"
     mono = 0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
     if sr != 16000:
         mono_16k = soxr.resample(mono.astype(np.float32), sr, 16000).astype(np.float32)
     else:
         mono_16k = np.ascontiguousarray(mono, dtype=np.float32)
 
-    transcriptor = PianoTranscription(device=use_dev, checkpoint_path=BYTEDANCE_CKPT)
-    res = transcriptor.transcribe(mono_16k, None)
+    try:
+        transcriptor = PianoTranscription(device=bd_dev, checkpoint_path=BYTEDANCE_CKPT)
+        res = transcriptor.transcribe(mono_16k, None)
+    except Exception:
+        if bd_dev != "cpu":
+            clear_accelerator_cache(profile["backend"])
+            transcriptor = PianoTranscription(device="cpu", checkpoint_path=BYTEDANCE_CKPT)
+            res = transcriptor.transcribe(mono_16k, None)
+        else:
+            raise
 
     notes: List[NoteEvent] = []
     for ne in res.get("est_note_events", []):
@@ -162,7 +178,7 @@ def transcribe_bytedance(
         pedals.append(PedalEvent(time=float(pe["offset_time"]), cc=64, value=0))
 
     del transcriptor
-    _clear_cuda(use_dev)
+    clear_accelerator_cache(profile["backend"])
 
     return StemTranscription(
         name="Grand Piano",
@@ -177,16 +193,19 @@ def transcribe_bytedance(
 def transcribe_ensemble(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> StemTranscription:
-    """Dual-AI Consensus Fusion combining Transkun v2 + ByteDance High-Res Piano on CUDA."""
+    """Dual-AI Consensus Fusion combining Transkun v2 + ByteDance High-Res Piano."""
+    profile = resolve_compute_profile(device)
+    dev_lbl = profile["display_label"]
     if progress_cb:
-        progress_cb(0.18, "Running Transkun v2 Transformer on RTX 4060...")
+        progress_cb(0.18, f"Running Transkun v2 Transformer on {dev_lbl}...")
     tk = transcribe_transkun_v2(audio_stereo, sr, device=device)
 
     if progress_cb:
-        progress_cb(0.55, "Running ByteDance High-Res Piano CRNN on RTX 4060...")
+        bd_lbl = dev_lbl if profile["backend"] in ("cuda", "rocm") else "CPU"
+        progress_cb(0.55, f"Running ByteDance High-Res Piano CRNN on {bd_lbl}...")
     bd = transcribe_bytedance(audio_stereo, sr, device=device)
 
     if progress_cb:
@@ -503,7 +522,7 @@ def _parse_yourmt3_mido(midi_file) -> List[StemTranscription]:
 def transcribe_yourmt3_multi(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
     """Run ISMIR 2024 YourMT3+ YPTF.MoE+Multi (PS) Transformer for multi-instrument + vocals + drums."""
@@ -519,9 +538,13 @@ def transcribe_yourmt3_multi(
     if not os.path.isfile(YOURMT3_CKPT):
         raise FileNotFoundError(f"YourMT3+ checkpoint missing: {YOURMT3_CKPT}")
 
-    use_dev = _pick_device(device)
+    profile = resolve_compute_profile(device)
+    use_dev = profile["torch_device"]
+    dev_lbl = profile["display_label"]
+    bsz = max(1, int(profile["yourmt3_bsz"]))
+
     if progress_cb:
-        progress_cb(0.20, "Loading YourMT3+ YPTF.MoE Mixture-of-Experts Transformer on RTX 4060...")
+        progress_cb(0.20, f"Loading YourMT3+ YPTF.MoE Transformer on {dev_lbl}...")
 
     with _checkpoint_unpickling_module_alias():
         ckpt = torch.load(YOURMT3_CKPT, map_location="cpu", weights_only=False)
@@ -544,11 +567,9 @@ def transcribe_yourmt3_multi(
     model.load_state_dict(sd, strict=True)
     model.midi_output_vocab = program_vocab_presets["gm_ext_plus"]
     model.midi_output_inverse_vocab = create_inverse_vocab(model.midi_output_vocab)
-    model.to(use_dev).eval()
 
     adapter = YourMT3Adapter(model_key="yptf_moe_ps")
     adapter.model = model
-    adapter.device_str = use_dev
     adapter._model_loaded = True
 
     mono = (
@@ -561,14 +582,33 @@ def transcribe_yourmt3_multi(
     else:
         mono_16k = np.ascontiguousarray(mono, dtype=np.float32)
 
-    if progress_cb:
-        progress_cb(0.45, "Transcribing all instruments, vocals & drums via YourMT3+ MoE on RTX 4060...")
+    features = adapter.preprocess(mono_16k, sr=16000)
 
-    mid_out = adapter.transcribe(mono_16k, sr=16000)
+    if progress_cb:
+        progress_cb(0.45, f"Transcribing all instruments, vocals & drums via YourMT3+ MoE on {dev_lbl}...")
+
+    def _run_ymt3(dev, run_bsz: int):
+        model.to(dev).eval()
+        adapter.device_str = str(dev)
+        with torch.inference_mode():
+            res = model.inference_file(bsz=run_bsz, audio_segments=features.to(dev))
+        return res[0] if isinstance(res, tuple) else res
+
+    try:
+        pred_token_arr = _run_ymt3(use_dev, bsz)
+    except Exception:
+        if use_dev != "cpu":
+            model.to("cpu")
+            clear_accelerator_cache(profile["backend"])
+            pred_token_arr = _run_ymt3("cpu", 1)
+        else:
+            raise
+
+    mid_out = adapter.decode(pred_token_arr)
 
     model.to("cpu")
-    del adapter, model, ckpt, sd
-    _clear_cuda(use_dev)
+    del adapter, model, ckpt, sd, features
+    clear_accelerator_cache(profile["backend"])
 
     if progress_cb:
         progress_cb(0.84, "Parsing tracks & reconstructing acoustic velocities from audio...")
@@ -581,17 +621,18 @@ def transcribe_yourmt3_multi(
 def transcribe_multi_instrument(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
-    """Transcribe full multi-instrument mix (YourMT3+ YPTF.MoE+Multi on RTX 4060, Demucs fallback)."""
+    """Transcribe full multi-instrument mix (YourMT3+ YPTF.MoE+Multi, Demucs fallback)."""
     if os.path.isfile(YOURMT3_CKPT):
         stems = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
         if stems:
             return stems
 
+    dev_lbl = resolve_compute_profile(device)["display_label"]
     if progress_cb:
-        progress_cb(0.14, "Separating 6 instrument stems with Meta HTDemucs on RTX 4060...")
+        progress_cb(0.14, f"Separating 6 instrument stems with Meta HTDemucs on {dev_lbl}...")
     stems = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
 
     results: List[StemTranscription] = []

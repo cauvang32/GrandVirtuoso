@@ -156,16 +156,16 @@ def _synthesize_test_mp3(mp3_path: str, duration_sec: float = 15.0) -> None:
     os.remove(wav_path)
 
 
-def test_rtx4060_mp3_to_sheet_pipeline(work_dir: str) -> None:
-    print("[2/3] Testing RTX 4060 end-to-end MP3 -> AI MIDI -> Playable Sheet PDF + MusicXML...")
-    mp3_path = os.path.join(work_dir, "rtx4060_piano_test.mp3")
-    mid_path = os.path.join(work_dir, "rtx4060_piano_test.mid")
-    pdf_path = os.path.join(work_dir, "rtx4060_piano_test_Sheet.pdf")
-    xml_path = os.path.join(work_dir, "rtx4060_piano_test_Sheet.musicxml")
+def test_auto_gpu_mp3_to_sheet_pipeline(work_dir: str) -> None:
+    print("[2/4] Testing Auto-Hardware end-to-end MP3 -> AI MIDI -> Playable Sheet PDF + MusicXML...")
+    mp3_path = os.path.join(work_dir, "auto_piano_test.mp3")
+    mid_path = os.path.join(work_dir, "auto_piano_test.mid")
+    pdf_path = os.path.join(work_dir, "auto_piano_test_Sheet.pdf")
+    xml_path = os.path.join(work_dir, "auto_piano_test_Sheet.musicxml")
 
     _synthesize_test_mp3(mp3_path, duration_sec=15.0)
     subprocess.run(
-        [AI_CLI, mp3_path, mid_path, "--mode", "solo"],
+        [AI_CLI, mp3_path, mid_path, "--mode", "solo", "--device", "auto"],
         check=True,
     )
     assert os.path.isfile(mid_path) and os.path.getsize(mid_path) > 100, "AI MIDI failed"
@@ -179,6 +179,8 @@ def test_rtx4060_mp3_to_sheet_pipeline(work_dir: str) -> None:
             mp3_path,
             "--difficulty",
             "standard",
+            "--device",
+            "auto",
             "--musicxml",
             "--json-progress",
         ],
@@ -196,15 +198,16 @@ def test_rtx4060_mp3_to_sheet_pipeline(work_dir: str) -> None:
                 done_obj = obj
     assert done_obj is not None, f"Missing done JSON event:\n{proc.stdout}\n{proc.stderr}"
     beat_src = done_obj.get("beat_source", "")
-    assert "RTX 4060" in beat_src or "Beat This!" in beat_src, (
-        f"Expected Beat This! RTX 4060 beat source, got {beat_src!r}\n{proc.stdout}"
+    assert "Beat This!" in beat_src, (
+        f"Expected Beat This! beat source, got {beat_src!r}\n{proc.stdout}"
     )
     assert done_obj.get("time_sig") == "4/4", f"Expected 4/4 meter with explicit 4/4 MIDI, got {done_obj.get('time_sig')!r}"
     _assert_valid_pdf(pdf_path, min_bytes=10000)
     assert os.path.isfile(xml_path) and os.path.getsize(xml_path) > 500, "Missing MusicXML"
     print(
-        f"  - RTX 4060 MP3->MIDI->Sheet PDF+MusicXML OK "
-        f"(PDF {os.path.getsize(pdf_path)//1024} KB, XML {os.path.getsize(xml_path)//1024} KB, meter={done_obj.get('time_sig')})"
+        f"  - Auto-Hardware MP3->MIDI->Sheet PDF+MusicXML OK "
+        f"(PDF {os.path.getsize(pdf_path)//1024} KB, XML {os.path.getsize(xml_path)//1024} KB, "
+        f"meter={done_obj.get('time_sig')}, beat={beat_src})"
     )
 
 
@@ -307,7 +310,7 @@ def main() -> int:
         if keep_preview and std_pdf:
             shutil.copy2(std_pdf, keep_preview)
             print(f"  - Saved preview PDF to {keep_preview}")
-        test_rtx4060_mp3_to_sheet_pipeline(work_dir)
+        test_auto_gpu_mp3_to_sheet_pipeline(work_dir)
         test_multi_instrument_layouts(work_dir)
         test_meter_key_silence_and_smoothing(work_dir)
         print("ALL SHEET ENGRAVER VERIFICATION TESTS PASSED!")

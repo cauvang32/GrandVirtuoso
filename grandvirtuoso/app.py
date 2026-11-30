@@ -233,7 +233,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         ai_btn = Gtk.Button(label="AI MP3 → MIDI")
         ai_btn.add_css_class("suggested-action")
-        ai_btn.set_tooltip_text("Transcribe MP3 / audio to MIDI on RTX 4060 GPU")
+        ai_btn.set_tooltip_text("Transcribe MP3 / audio to MIDI (Auto GPU / Integrated GPU / CPU)")
         ai_btn.connect("clicked", lambda _b: self._open_ai_transcriber_dialog())
         header.pack_end(ai_btn)
 
@@ -1575,13 +1575,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         dlg.set_child(box)
         dlg.present(self)
 
-    # ------------------------------------------------------------------ RTX 4060 AI Transcriber
+    # ------------------------------------------------------------------ AI Audio Transcriber
     def _open_ai_transcriber_dialog(self, initial_audio_path: Optional[str] = None) -> None:
         if not (os.path.isfile(AI_PYTHON) and os.path.isfile(AI_WORKER)):
             self._toast("AI Transcriber environment not found in ai_venv/")
             return
 
-        dlg = Adw.Dialog(title="RTX 4060 AI Audio → MIDI Studio")
+        dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
         dlg.set_content_width(500)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -1590,27 +1590,33 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.set_margin_start(18)
         box.set_margin_end(18)
 
-        # GPU Status Row
+        # Hardware Status Row
         hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title_lbl = Gtk.Label(label="Neural Audio-to-MIDI Transcription")
         title_lbl.add_css_class("gv-song-title")
         title_lbl.set_hexpand(True)
         title_lbl.set_halign(Gtk.Align.START)
-        gpu_badge = Gtk.Label(label="Detecting GPU...")
+        gpu_badge = Gtk.Label(label="Detecting Hardware...")
         gpu_badge.add_css_class("gv-now-badge")
         hdr_row.append(title_lbl)
         hdr_row.append(gpu_badge)
         box.append(hdr_row)
 
         def fetch_gpu() -> None:
-            txt = "CPU Mode"
+            txt = "CPU Mode (Auto)"
             try:
                 out = subprocess.check_output([AI_PYTHON, AI_WORKER, "--gpu-info"], text=True, timeout=6)
                 info = json.loads(out.strip())
-                if info.get("cuda_available"):
-                    name = str(info.get("device_name", "NVIDIA GPU")).replace("NVIDIA GeForce ", "")
+                ap = info.get("auto_profile") or {}
+                if ap.get("badge_text"):
+                    txt = str(ap["badge_text"])
+                elif info.get("cuda_available") or info.get("rocm_available"):
+                    vendor = str(info.get("gpu_vendor", "GPU"))
+                    name = str(info.get("device_name", "")).replace("NVIDIA GeForce ", "")
                     vram = info.get("vram_mb", 0)
-                    txt = f"{name} • {vram} MB CUDA"
+                    txt = f"{vendor} ({name}) • {vram} MB"
+                elif info.get("igpu_available"):
+                    txt = f"Integrated GPU • {info.get('device_name', '')}"
             except Exception:
                 pass
             GLib.idle_add(gpu_badge.set_text, txt)
@@ -1702,7 +1708,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
             ("Full Song → Piano Only (Demucs 6-Stem + Transkun v2)", "song-piano"),
             ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
-            ("Full Song → All Instruments MIDI (YourMT3+ MoE RTX 4060)", "multi"),
+            ("Full Song → All Instruments MIDI (YourMT3+ MoE AI)", "multi"),
         ]
         mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
         mode_lbl.add_css_class("gv-section-label")
@@ -1710,6 +1716,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.append(mode_lbl)
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
+
+        hw_modes = [
+            ("Hardware: Auto (Recommended — System Specs)", "auto"),
+            ("NVIDIA / AMD GPU (CUDA / ROCm)", "cuda"),
+            ("Integrated GPU (Intel / DirectML / Apple)", "igpu"),
+            ("CPU Only", "cpu"),
+        ]
+        hw_dd = Gtk.DropDown.new_from_strings([h[0] for h in hw_modes])
+        box.append(hw_dd)
 
         opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         clean_modes = [("Balanced Cleanup", "balanced"), ("Strict (Extra Clean)", "strict"), ("Raw / Detailed", "off")]
@@ -1736,7 +1751,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         also_sheet_row.append(also_sheet_sw)
         box.append(also_sheet_row)
 
-        stage_lbl = Gtk.Label(label="Ready on RTX 4060")
+        stage_lbl = Gtk.Label(label="Ready (Auto Hardware)")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
         stage_lbl.set_visible(False)
@@ -1750,7 +1765,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_row.set_halign(Gtk.Align.END)
         cancel_btn = Gtk.Button(label="Cancel")
-        run_btn = Gtk.Button(label="Transcribe on RTX 4060")
+        run_btn = Gtk.Button(label="Transcribe Audio")
         run_btn.add_css_class("suggested-action")
         btn_row.append(cancel_btn)
         btn_row.append(run_btn)
@@ -1770,6 +1785,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             out_p = state["output"] or (os.path.splitext(audio_p)[0] + "_AI.mid")
             mode_val = modes[int(mode_dd.get_selected())][1]
             clean_val = clean_modes[int(clean_dd.get_selected())][1]
+            hw_val = hw_modes[int(hw_dd.get_selected())][1]
 
             cmd = [
                 AI_PYTHON,
@@ -1781,7 +1797,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 "--clean",
                 clean_val,
                 "--device",
-                "cuda",
+                hw_val,
                 "--json-progress",
             ]
             if split_sw.get_active():
@@ -1793,10 +1809,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             choose_in_btn.set_sensitive(False)
             choose_out_btn.set_sensitive(False)
             mode_dd.set_sensitive(False)
+            hw_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
             prog_bar.set_fraction(0.03)
-            stage_lbl.set_text("Starting AI worker on RTX 4060...")
+            stage_lbl.set_text("Starting AI worker...")
 
             def worker() -> None:
                 try:
@@ -1891,7 +1908,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.set_margin_start(18)
         box.set_margin_end(18)
 
-        hdr = Gtk.Label(label="LilyPond 2.24.4 + RTX 4060 Beat This! Engraving")
+        hdr = Gtk.Label(label="LilyPond 2.24.4 + Beat This! Neural Engraving")
         hdr.add_css_class("gv-song-title")
         hdr.set_halign(Gtk.Align.START)
         box.append(hdr)
@@ -2001,7 +2018,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             box.append(r)
             return sw
 
-        gpu_beats_sw = make_toggle("RTX 4060 Beat This! Neural Barline Alignment", True)
+        gpu_beats_sw = make_toggle("Beat This! Neural Barline Alignment (Auto GPU/CPU)", True)
         chords_sw = make_toggle("Chord Symbols Above Staff (Cmaj7, Am...)", True)
         pedals_sw = make_toggle("Sustain Pedal Markings (Ped. / *)", True)
         fing_sw = make_toggle("Piano Fingering Numbers (1–5)", False)
@@ -2052,6 +2069,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 "--chords" if chords_sw.get_active() else "--no-chords",
                 "--pedals" if pedals_sw.get_active() else "--no-pedals",
                 "--fingerings" if fing_sw.get_active() else "--no-fingerings",
+                "--device",
+                "auto",
                 "--json-progress",
             ]
             if state["audio"] and os.path.isfile(state["audio"]):

@@ -1,4 +1,4 @@
-"""CLI & streaming JSON worker for RTX 4060 AI Audio-to-MIDI transcription."""
+"""CLI & streaming JSON worker for GPU / Integrated GPU / CPU AI Audio-to-MIDI transcription."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from ai_transcriber.engines import (  # noqa: E402
     transcribe_multi_instrument,
     transcribe_transkun_v2,
 )
-from ai_transcriber.gpu_info import get_gpu_info  # noqa: E402
+from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile  # noqa: E402
 from ai_transcriber.postprocess import (  # noqa: E402
     StemTranscription,
     clean_notes,
@@ -44,7 +44,7 @@ def run_transcription(
     mode: str = "solo",
     split_hands: bool = True,
     clean_level: str = "balanced",
-    device: str = "cuda",
+    device: str = "auto",
     json_progress: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -52,20 +52,20 @@ def run_transcription(
         stem = os.path.splitext(input_audio)[0]
         output_midi = f"{stem}_AI.mid"
 
-    gpu = get_gpu_info()
-    use_dev = "cuda" if (device == "cuda" and gpu["cuda_available"]) else "cpu"
+    profile = resolve_compute_profile(device)
+    dev_lbl = profile["display_label"]
 
     _emit(json_progress, 0.05, f"Decoding audio ({os.path.basename(input_audio)})...")
     audio_stereo, sr = decode_audio_ffmpeg(input_audio, target_sr=44100)
     dur_sec = float(audio_stereo.shape[0]) / float(sr)
 
-    _emit(json_progress, 0.12, f"Analyzing beat & tempo on {gpu['device_name']}...")
+    _emit(json_progress, 0.12, f"Analyzing beat & tempo on {dev_lbl}...")
     bpm = 0.0
-    if use_dev == "cuda":
+    if not profile["is_cpu"]:
         try:
             from sheet_engraver.beat_tracker import track_beats_cuda
 
-            grid = track_beats_cuda(input_audio, device=use_dev)
+            grid = track_beats_cuda(input_audio, device=device)
             if grid.avg_bpm > 20.0:
                 bpm = float(grid.avg_bpm)
         except Exception:
@@ -76,21 +76,21 @@ def run_transcription(
 
     stems: List[StemTranscription] = []
     if mode == "solo":
-        _emit(json_progress, 0.25, f"Running Transkun v2 Transformer on {gpu['device_name']}...")
-        st = transcribe_transkun_v2(audio_stereo, sr, device=use_dev)
+        _emit(json_progress, 0.25, f"Running Transkun v2 Transformer on {dev_lbl}...")
+        st = transcribe_transkun_v2(audio_stereo, sr, device=device)
         stems = [st]
     elif mode == "song-piano":
-        _emit(json_progress, 0.18, f"Isolating Piano stem via Meta HTDemucs_6s on {gpu['device_name']}...")
-        sep = separate_stems_htdemucs_6s(audio_stereo, sr, device=use_dev)
+        _emit(json_progress, 0.18, f"Isolating Piano stem via Meta HTDemucs_6s on {dev_lbl}...")
+        sep = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
         p_audio, p_sr = sep["piano"]
-        _emit(json_progress, 0.62, f"Transcribing isolated Piano with Transkun v2 on {gpu['device_name']}...")
-        st = transcribe_transkun_v2(p_audio, p_sr, device=use_dev)
+        _emit(json_progress, 0.62, f"Transcribing isolated Piano with Transkun v2 on {dev_lbl}...")
+        st = transcribe_transkun_v2(p_audio, p_sr, device=device)
         stems = [st]
     elif mode == "ensemble":
         st = transcribe_ensemble(
             audio_stereo,
             sr,
-            device=use_dev,
+            device=device,
             progress_cb=lambda p, msg: _emit(json_progress, p, msg),
         )
         stems = [st]
@@ -98,7 +98,7 @@ def run_transcription(
         stems = transcribe_multi_instrument(
             audio_stereo,
             sr,
-            device=use_dev,
+            device=device,
             progress_cb=lambda p, msg: _emit(json_progress, p, msg),
         )
     else:
@@ -120,7 +120,7 @@ def run_transcription(
         "bpm": bpm,
         "duration_sec": round(dur_sec, 2),
         "elapsed_sec": round(elapsed, 2),
-        "device": gpu["device_name"] if use_dev == "cuda" else "CPU",
+        "device": profile["badge_text"],
     }
     if json_progress:
         print(json.dumps(summary), flush=True)
@@ -136,7 +136,7 @@ def run_transcription(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="grandvirtuoso-ai",
-        description="GrandVirtuoso RTX 4060 AI Audio-to-MIDI Transcriber",
+        description="GrandVirtuoso AI Audio-to-MIDI Transcriber (Auto GPU / Integrated GPU / CPU)",
     )
     parser.add_argument("input_audio", nargs="?", help="Input audio file (.mp3, .wav, .flac, .ogg, .m4a, ...)")
     parser.add_argument("output_midi", nargs="?", help="Output MIDI path (.mid)")
@@ -149,7 +149,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
     parser.add_argument("--clean", choices=["off", "balanced", "strict"], default="balanced")
-    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "igpu", "xpu", "directml", "mps", "cpu"],
+        default="auto",
+        help="Compute hardware profile (default: auto based on system specs)",
+    )
     parser.add_argument("--json-progress", action="store_true")
     parser.add_argument("--gpu-info", action="store_true")
 

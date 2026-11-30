@@ -1,23 +1,23 @@
 # GrandVirtuoso Studio
 
-An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively for Linux with a C++ DSP mastering engine, **VST3 / CLAP** plugin hosting, **RTX 4060 CUDA AI Audio-to-MIDI** transcription, and a **Human-Playable Sheet Music PDF Studio** engraved with LilyPond 2.24.4.
+An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively for Linux and Windows with a C++ DSP mastering engine, **VST3 / CLAP** plugin hosting, **GPU / Integrated GPU / CPU AI Audio-to-MIDI** transcription, and a **Human-Playable Sheet Music PDF Studio** engraved with LilyPond 2.24.4.
 
 ## Key Capabilities
 
 ### 1. Studio Synthesis, VST3 / CLAP & 32-bit DSP Engine (`engine/`)
-- **Native 48 kHz C++ Engine**: `libfluidsynth.so.3` (512 voices, 7th-order sinc interpolation) paired with an in-process **CLAP 1.2.10** & **VST3** instrument plugin host for multi-instrument arrangements.
+- **Native 48 kHz C++ Engine**: `libfluidsynth.so.3` / `libfluidsynth-3.dll` (512 voices, 7th-order sinc interpolation) paired with an in-process **CLAP 1.2.10** & **VST3** instrument plugin host for multi-instrument arrangements.
 - **32-bit Float Studio Mastering Chain**: Sympathetic damper-pedal resonance, 3-band musical EQ, bass-anchored stereo imaging, 8-channel Walsh-Hadamard FDN Concert Hall Reverb, and a 5 ms look-ahead true-peak soft limiter.
 - **Offline Studio SoundFonts & Plugins**: Pre-configured for **Salamander Grand Piano V3**, **YDP Concert Grand**, **MuseScore General**, **Surge XT**, **Odin2**, **Sforzando / Dexed**, and orchestral VST3/CLAP instruments.
 - **60fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, and lossless **24-bit WAV/FLAC** or **320 kbps MP3** export.
 
-### 2. RTX 4060 AI Audio → MIDI Transcriber (`ai_transcriber/`)
-- **GPU Transformer Inference (`cuda`)**:
+### 2. AI Audio → MIDI Transcriber (`ai_transcriber/`)
+- **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend selection across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on your system's VRAM and RAM.
   - **Solo / Dual-AI Piano**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** ensemble (`--mode solo`, `--mode ensemble`) plus **HTDemucs 6-stem** piano isolation (`--mode song-piano`).
-  - **Full-Song Multi-Instrument + Vocals + Drums (`--mode multi`)**: **YourMT3+ `YPTF.MoE+Multi (PS)`** (Mixture-of-Experts Perceiver-TF Transformer) with STFT **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** RTX 4060 BPM detection, and GM percussion Channel 9 separation.
+  - **Full-Song Multi-Instrument + Vocals + Drums (`--mode multi`)**: **YourMT3+ `YPTF.MoE+Multi (PS)`** (Mixture-of-Experts Perceiver-TF Transformer) with STFT **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** BPM detection, and GM percussion Channel 9 separation.
 - **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, preserves drum hits, smooths sustain pedals, and assigns tracks cleanly by GM program.
 
 ### 3. Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
-- **RTX 4060 Beat, Downbeat & Meter Fidelity**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer on CUDA) while preserving explicit MIDI `4/4` / `3/4` / `2/4` time signatures and key signature headers.
+- **Neural Beat, Downbeat & Meter Fidelity**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer across GPU / Integrated GPU / CPU) while preserving explicit MIDI `4/4` / `3/4` / `2/4` time signatures and key signature headers.
 - **Biomechanical Playability Optimizer**:
   - **Standard** (<= 14 semitone span, up to 4 notes/hand, 16th-note grid)
   - **Easy / Sight-Reading** (<= 12 semitone span, max 2 notes/hand, 8th-note grid, fingerings)
@@ -38,14 +38,14 @@ python3 grandvirtuoso.py
 
 ### Command-Line Tools
 ```bash
-# Transcribe solo piano or full-band multi-instrument mix to MIDI on RTX 4060 CUDA
-grandvirtuoso-ai song.mp3 song.mid --mode solo
-grandvirtuoso-ai full_band_song.mp3 song_multi.mid --mode multi
+# Transcribe solo piano or full-band multi-instrument mix to MIDI (Auto GPU / iGPU / CPU)
+grandvirtuoso-ai song.mp3 song.mid --mode solo --device auto
+grandvirtuoso-ai full_band_song.mp3 song_multi.mid --mode multi --device auto
 
 # Engrave playable sheet music PDF (+ editable .musicxml)
 grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml
 
-# Engrave AI MIDI using Beat This! RTX 4060 beat alignment from the original audio
+# Engrave AI MIDI using Beat This! neural beat alignment from the original audio
 grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standard --musicxml
 ```
 

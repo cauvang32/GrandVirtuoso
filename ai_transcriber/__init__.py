@@ -1,1 +1,1 @@
-"""RTX 4060 GPU-Accelerated Audio-to-MIDI AI Transcriber."""
+"""GPU & Integrated GPU Accelerated Audio-to-MIDI AI Transcriber."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RTX 4060 AI Audio-to-MIDI Benchmark & Ground-Truth Note Onset F1 Verification."""
+"""GPU / Auto Hardware AI Audio-to-MIDI Benchmark & Ground-Truth Note Onset F1 Verification."""
 
 from __future__ import annotations
 
@@ -47,6 +47,17 @@ def compute_onset_f1(ref_notes, est_notes, tol_sec: float = 0.055) -> Tuple[floa
 
 
 def main() -> int:
+    from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile
+
+    hw = get_gpu_info()
+    assert "auto_profile" in hw, "Missing auto_profile in get_gpu_info()"
+    for req in ("auto", "igpu", "cpu"):
+        prof = resolve_compute_profile(req)
+        assert prof["backend"] in ("cuda", "rocm", "xpu", "directml", "mps", "cpu")
+        assert prof["tier"] in ("high", "medium", "integrated", "cpu")
+        assert prof["yourmt3_bsz"] >= 1
+    print(f"=== Hardware Profile (auto): {resolve_compute_profile('auto')['badge_text']} ===")
+
     print("=== 1. Rendering 15s Ground-Truth Piano MP3 (320k) ===")
     piano_sfs, gm_sfs = discover_soundfonts()
     salamander = next(p for _, p in piano_sfs if "salamander" in p.lower())
@@ -68,11 +79,11 @@ def main() -> int:
             eng.destroy()
         print(f"  Rendered MP3: {os.path.getsize(piano_mp3) / 1024:.1f} KB, GT notes={len(gt_clip_notes)}")
 
-        # 2. Solo Piano Mode (Transkun v2 on RTX 4060)
-        print("\n=== 2. Testing 'solo' (Transkun v2 on RTX 4060) ===")
+        # 2. Solo Piano Mode (Transkun v2 with Auto Compute Profile)
+        print("\n=== 2. Testing 'solo' (Transkun v2 — Auto Hardware) ===")
         mid_solo = os.path.join(tmpd, "out_solo.mid")
         t0 = time.perf_counter()
-        subprocess.run([AI_CLI, piano_mp3, mid_solo, "--mode", "solo", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, piano_mp3, mid_solo, "--mode", "solo", "--device", "auto"], check=True)
         dt_solo = time.perf_counter() - t0
         pm_solo = parse_midi(mid_solo)
         prec, rec, f1 = compute_onset_f1(gt_clip_notes, pm_solo.notes)
@@ -83,11 +94,11 @@ def main() -> int:
         assert len(pm_solo.tracks) == 2, f"Expected L/R split tracks, got {len(pm_solo.tracks)}"
         assert uniq_vel >= 15, f"Expected expressive velocities, got {uniq_vel}"
 
-        # 3. Ultra-Accurate Dual-AI Ensemble Mode (Transkun v2 + ByteDance on RTX 4060)
-        print("\n=== 3. Testing 'ensemble' (Transkun v2 + ByteDance on RTX 4060) ===")
+        # 3. Ultra-Accurate Dual-AI Ensemble Mode (Transkun v2 + ByteDance Auto)
+        print("\n=== 3. Testing 'ensemble' (Transkun v2 + ByteDance — Auto Hardware) ===")
         mid_ens = os.path.join(tmpd, "out_ensemble.mid")
         t0 = time.perf_counter()
-        subprocess.run([AI_CLI, piano_mp3, mid_ens, "--mode", "ensemble", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, piano_mp3, mid_ens, "--mode", "ensemble", "--device", "auto"], check=True)
         dt_ens = time.perf_counter() - t0
         pm_ens = parse_midi(mid_ens)
         ep, er, ef1 = compute_onset_f1(gt_clip_notes, pm_ens.notes)
@@ -106,22 +117,22 @@ def main() -> int:
         finally:
             eng_p.destroy()
         mid_ped = os.path.join(tmpd, "out_ped.mid")
-        subprocess.run([AI_CLI, ped_mp3, mid_ped, "--mode", "ensemble", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, ped_mp3, mid_ped, "--mode", "ensemble", "--device", "auto"], check=True)
         pm_ped_out = parse_midi(mid_ped)
         ped_cc64 = sum(1 for e in pm_ped_out.events if (e.status & 0xF0) == 0xB0 and e.d1 == 64)
         print(f"  Pedaled Clip Ensemble: notes={len(pm_ped_out.notes)} CC64={ped_cc64}")
         assert ped_cc64 >= 2, f"Expected ByteDance/Ensemble sustain pedal events, got {ped_cc64}"
 
-        # 4. Song -> Piano Only Mode (Demucs htdemucs_6s + Transkun v2 on RTX 4060)
-        print("\n=== 4. Testing 'song-piano' (Demucs 6-Stem + Transkun v2 on RTX 4060) ===")
+        # 4. Song -> Piano Only Mode (Demucs htdemucs_6s + Transkun v2 Auto)
+        print("\n=== 4. Testing 'song-piano' (Demucs 6-Stem + Transkun v2 — Auto Hardware) ===")
         mid_sp = os.path.join(tmpd, "out_song_piano.mid")
-        subprocess.run([AI_CLI, piano_mp3, mid_sp, "--mode", "song-piano", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, piano_mp3, mid_sp, "--mode", "song-piano", "--device", "auto"], check=True)
         pm_sp = parse_midi(mid_sp)
         print(f"  Song-Piano (Demucs + Transkun): notes={len(pm_sp.notes)} tracks={len(pm_sp.tracks)}")
         assert len(pm_sp.notes) > 20
 
-        # 5. Multi-Instrument Mode (YourMT3+ YPTF.MoE+Multi on RTX 4060)
-        print("\n=== 5. Testing 'multi' on Orchestra Mix (YourMT3+ MoE on RTX 4060) ===")
+        # 5. Multi-Instrument Mode (YourMT3+ YPTF.MoE+Multi Auto)
+        print("\n=== 5. Testing 'multi' on Orchestra Mix (YourMT3+ MoE — Auto Hardware) ===")
         multi_mp3 = os.path.join(tmpd, "multi_test.mp3")
         pm_multi_gt = parse_midi("/home/quocanh/Documents/MIDI/Re_Aoharu_–_Nor_[Blue_Archive_4th_PV_Orchestra]-1.mid")
         eng2 = EngineBridge()
@@ -134,7 +145,7 @@ def main() -> int:
 
         mid_multi = os.path.join(tmpd, "out_multi.mid")
         t0 = time.perf_counter()
-        subprocess.run([AI_CLI, multi_mp3, mid_multi, "--mode", "multi", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, multi_mp3, mid_multi, "--mode", "multi", "--device", "auto"], check=True)
         dt_multi = time.perf_counter() - t0
         pm_multi = parse_midi(mid_multi)
         print(f"  Orchestra Multi-AI ({dt_multi:.2f}s): notes={len(pm_multi.notes)} tracks={[(t.name, t.instrument_name, t.channel, t.note_count) for t in pm_multi.tracks]}")
@@ -211,7 +222,7 @@ def main() -> int:
 
         band_mid = os.path.join(tmpd, "full_band_AI.mid")
         t0 = time.perf_counter()
-        subprocess.run([AI_CLI, band_mp3, band_mid, "--mode", "multi", "--device", "cuda"], check=True)
+        subprocess.run([AI_CLI, band_mp3, band_mid, "--mode", "multi", "--device", "auto"], check=True)
         dt_band = time.perf_counter() - t0
         pm_band = parse_midi(band_mid)
 
@@ -246,7 +257,7 @@ def main() -> int:
         assert os.path.isfile(band_pdf) and os.path.getsize(band_pdf) > 10000, "Failed multi-instrument Sheet PDF"
         print(f"  Full-Band Sheet PDF OK ({os.path.getsize(band_pdf)//1024} KB)")
 
-    print("\nALL RTX 4060 AI TRANSCRIPTION CHECKS PASSED!")
+    print("\nALL GPU / AUTO AI TRANSCRIPTION CHECKS PASSED!")
     return 0
 
 

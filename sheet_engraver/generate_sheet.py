@@ -81,7 +81,7 @@ def generate_sheet_pdf(
     show_fingerings: bool = False,
     save_musicxml: bool = False,
     title: Optional[str] = None,
-    device: str = "cuda",
+    device: str = "auto",
     json_progress: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -103,7 +103,7 @@ def generate_sheet_pdf(
     if not melodic_notes:
         raise RuntimeError("No melodic notes found in MIDI file.")
 
-    _emit(json_progress, 0.22, "Computing beat grid & barlines (Beat This! RTX 4060 if needed)...")
+    _emit(json_progress, 0.22, "Computing beat grid & barlines (Beat This! neural alignment)...")
     beat_grid = build_beat_grid(parsed, audio_path=audio_path, use_gpu_beats=use_gpu_beats, device=device)
 
     _emit(json_progress, 0.42, "Analyzing key signature, enharmonics & harmony...")
@@ -261,11 +261,11 @@ def generate_sheet_pdf(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="grandvirtuoso-sheet",
-        description="GrandVirtuoso RTX 4060 AI Human-Playable Sheet Music PDF Engraver",
+        description="GrandVirtuoso AI Human-Playable Sheet Music PDF Engraver (Auto GPU / iGPU / CPU)",
     )
     parser.add_argument("input_midi", help="Input MIDI file (.mid, .midi)")
     parser.add_argument("output_pdf", nargs="?", help="Output PDF path (.pdf)")
-    parser.add_argument("--audio", default=None, help="Optional source audio for RTX 4060 Beat This! alignment")
+    parser.add_argument("--audio", default=None, help="Optional source audio for Beat This! neural barline alignment")
     parser.add_argument("--difficulty", choices=["standard", "easy", "virtuoso"], default="standard")
     parser.add_argument("--layout", choices=["auto", "piano-reduction", "full-score"], default="auto")
     parser.add_argument("--gpu-beats", dest="gpu_beats", action="store_true", default=True)
@@ -278,7 +278,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-fingerings", dest="fingerings", action="store_false")
     parser.add_argument("--musicxml", action="store_true", default=False)
     parser.add_argument("--title", default=None)
-    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "igpu", "xpu", "directml", "mps", "cpu"],
+        default="auto",
+    )
     parser.add_argument("--json-progress", action="store_true")
 
     args = parser.parse_args(argv)

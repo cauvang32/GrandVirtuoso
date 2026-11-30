@@ -7,10 +7,12 @@ import math
 import os
 import subprocess
 import tempfile
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
+
+from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 
 
 def decode_audio_ffmpeg(audio_path: str, target_sr: int = 44100) -> Tuple[np.ndarray, int]:
@@ -61,12 +63,17 @@ def rms_dbfs(audio: np.ndarray) -> float:
 def separate_stems_htdemucs_6s(
     audio_stereo: np.ndarray,
     sr: int,
-    device: str = "cuda",
+    device: str = "auto",
+    shifts: Optional[int] = None,
 ) -> Dict[str, Tuple[np.ndarray, int]]:
-    """Separate stereo audio into 6 stems ('drums','bass','other','vocals','guitar','piano') on CUDA."""
+    """Separate stereo audio into 6 stems ('drums','bass','other','vocals','guitar','piano') on GPU/iGPU/CPU."""
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
+
+    profile = resolve_compute_profile(device)
+    n_shifts = int(profile["demucs_shifts"]) if shifts is None else int(shifts)
+    use_dev = profile["torch_device"]
 
     model = get_model("htdemucs_6s")
     model_sr = int(model.samplerate)
@@ -78,39 +85,47 @@ def separate_stems_htdemucs_6s(
     else:
         audio_rs = audio_stereo
 
-    use_dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
-    model.to(use_dev)
     model.eval()
+    wav_cpu = torch.from_numpy(audio_rs.T).unsqueeze(0)
 
-    # Shape: (1, 2, samples)
-    wav_t = torch.from_numpy(audio_rs.T).unsqueeze(0).to(use_dev)
-    mean = wav_t.mean(dim=(1, 2), keepdim=True)
-    std = wav_t.std(dim=(1, 2), keepdim=True).clamp(min=1e-6)
-    wav_norm = (wav_t - mean) / std
+    def _run_on(dev) -> torch.Tensor:
+        model.to(dev)
+        wav_t = wav_cpu.to(dev)
+        mean = wav_t.mean(dim=(1, 2), keepdim=True)
+        std = wav_t.std(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+        wav_norm = (wav_t - mean) / std
+        with torch.no_grad():
+            sources = apply_model(
+                model,
+                wav_norm,
+                device=dev,
+                shifts=n_shifts,
+                split=True,
+                overlap=0.25,
+                progress=False,
+            )
+        return (sources * std.unsqueeze(1) + mean.unsqueeze(1))[0].cpu()
 
-    with torch.no_grad():
-        sources = apply_model(
-            model,
-            wav_norm,
-            device=use_dev,
-            shifts=1,
-            split=True,
-            overlap=0.25,
-            progress=False,
-        )
-    sources = sources * std.unsqueeze(1) + mean.unsqueeze(1)
-    out_np = sources[0].cpu().numpy()  # (num_sources, 2, samples)
+    try:
+        out_t = _run_on(use_dev)
+    except Exception:
+        if use_dev != "cpu":
+            model.to("cpu")
+            clear_accelerator_cache(profile["backend"])
+            out_t = _run_on("cpu")
+        else:
+            raise
+
+    out_np = out_t.numpy()  # (num_sources, 2, samples)
 
     result: Dict[str, Tuple[np.ndarray, int]] = {}
     for idx, name in enumerate(model.sources):
         stem_audio = np.ascontiguousarray(out_np[idx].T, dtype=np.float32)
         result[name] = (stem_audio, model_sr)
 
-    # Free VRAM immediately before loading transcription models
+    # Free accelerator VRAM immediately before loading transcription models
     model.to("cpu")
-    del model, sources, wav_t, wav_norm
-    gc.collect()
-    if use_dev == "cuda":
-        torch.cuda.empty_cache()
+    del model, out_t, wav_cpu
+    clear_accelerator_cache(profile["backend"])
 
     return result

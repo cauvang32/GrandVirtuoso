@@ -1,9 +1,8 @@
-"""RTX 4060 Neural Beat & Downbeat Tracking (CPJKU Beat This! Transformer) + MIDI Beat Grid."""
+"""Neural Beat & Downbeat Tracking (CPJKU Beat This! Transformer) + MIDI Beat Grid."""
 
 from __future__ import annotations
 
 import bisect
-import gc
 import math
 import os
 import statistics
@@ -13,6 +12,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from ai_transcriber.gpu_info import clear_accelerator_cache, resolve_compute_profile
 from ai_transcriber.separator import decode_audio_ffmpeg
 
 
@@ -83,29 +83,39 @@ def _pad_grid_to_start(
 
 def track_beats_cuda(
     audio_path: str,
-    device: str = "cuda",
+    device: str = "auto",
     first_note_sec: float = 0.0,
     preferred_time_sig: Optional[Tuple[int, int]] = None,
 ) -> BeatGrid:
-    """Run CPJKU Beat This! ISMIR 2024 Transformer on RTX 4060 CUDA."""
-    import torch
+    """Run CPJKU Beat This! ISMIR 2024 Transformer on best available GPU / Integrated GPU / CPU."""
     from beat_this.inference import Audio2Beats
 
-    use_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    profile = resolve_compute_profile(device)
+    use_dev = profile["torch_device"]
     audio_stereo, sr = decode_audio_ffmpeg(audio_path, target_sr=22050)
     mono = np.ascontiguousarray(0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1]), dtype=np.float32)
 
-    a2b = Audio2Beats(checkpoint_path="final0", device=use_dev)
-    beats_arr, downbeats_arr = a2b(mono, sr)
+    used_cpu_fallback = profile["is_cpu"]
+    a2b = None
+    try:
+        a2b = Audio2Beats(checkpoint_path="final0", device=use_dev)
+        beats_arr, downbeats_arr = a2b(mono, sr)
+    except Exception:
+        if use_dev != "cpu":
+            del a2b
+            clear_accelerator_cache(profile["backend"])
+            used_cpu_fallback = True
+            a2b = Audio2Beats(checkpoint_path="final0", device="cpu")
+            beats_arr, downbeats_arr = a2b(mono, sr)
+        else:
+            raise
 
     beats = [float(x) for x in beats_arr]
     downbeats = [float(x) for x in downbeats_arr]
 
-    # Free GPU memory
+    # Free accelerator memory
     del a2b
-    gc.collect()
-    if use_dev == "cuda":
-        torch.cuda.empty_cache()
+    clear_accelerator_cache(profile["backend"])
 
     if len(beats) < 2:
         pref_num = preferred_time_sig[0] if (preferred_time_sig and preferred_time_sig[0] in (2, 3, 4)) else 4
@@ -150,7 +160,7 @@ def track_beats_cuda(
         avg_bpm *= 0.5
 
     padded_beats = _pad_grid_to_start(beats, downbeats, ts_num, first_note_sec=first_note_sec)
-    src = f"Beat This! ({torch.cuda.get_device_name(0)})" if use_dev == "cuda" else "Beat This! (CPU)"
+    src = f"Beat This! ({'CPU' if used_cpu_fallback else profile['display_label']})"
     return BeatGrid(
         beat_times=padded_beats,
         downbeat_times=downbeats,
@@ -184,9 +194,9 @@ def build_beat_grid(
     parsed_midi,
     audio_path: Optional[str] = None,
     use_gpu_beats: bool = True,
-    device: str = "cuda",
+    device: str = "auto",
 ) -> BeatGrid:
-    """Select best BeatGrid: Beat This! CUDA on audio (or rendered MIDI if unaligned), else MIDI tempo grid."""
+    """Select best BeatGrid: Beat This! on audio (or rendered MIDI if unaligned), else MIDI tempo grid."""
     first_note_sec = min((n.start for n in parsed_midi.notes), default=0.0)
     pref_ts = parsed_midi.time_sig if getattr(parsed_midi, "has_explicit_time_sig", False) else None
 
