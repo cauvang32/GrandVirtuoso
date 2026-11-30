@@ -1,0 +1,303 @@
+"""Target Instrument Set List Catalog, Presets & Electronic Timbre Refinement."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .postprocess import NoteEvent, StemTranscription
+
+
+@dataclass(frozen=True)
+class TargetInstrumentSpec:
+    key: str
+    label: str
+    short_label: str
+    gm_program: int
+    program_range: Tuple[int, ...]
+    primary_stem: str
+    is_drum: bool = False
+    pitch_min: int = 21
+    pitch_max: int = 108
+
+
+TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
+    TargetInstrumentSpec(
+        key="piano",
+        label="Acoustic Grand Piano",
+        short_label="Grand Piano",
+        gm_program=0,
+        program_range=(0, 1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        primary_stem="piano",
+        pitch_min=21,
+        pitch_max=108,
+    ),
+    TargetInstrumentSpec(
+        key="electric_piano",
+        label="Electric Piano (Rhodes / FM)",
+        short_label="Electric Piano",
+        gm_program=4,
+        program_range=(2, 4, 5),
+        primary_stem="other",
+        pitch_min=28,
+        pitch_max=103,
+    ),
+    TargetInstrumentSpec(
+        key="acoustic_guitar",
+        label="Acoustic Guitar",
+        short_label="Acoustic Guitar",
+        gm_program=24,
+        program_range=(24, 25, 26, 27),
+        primary_stem="guitar",
+        pitch_min=40,
+        pitch_max=88,
+    ),
+    TargetInstrumentSpec(
+        key="electric_guitar",
+        label="Electric Guitar (Clean / Distortion)",
+        short_label="Electric Guitar",
+        gm_program=30,
+        program_range=(28, 29, 30, 31),
+        primary_stem="guitar",
+        pitch_min=40,
+        pitch_max=92,
+    ),
+    TargetInstrumentSpec(
+        key="bass",
+        label="Bass (Electric / Synth Bass)",
+        short_label="Bass",
+        gm_program=33,
+        program_range=tuple(range(32, 40)),
+        primary_stem="bass",
+        pitch_min=24,
+        pitch_max=64,
+    ),
+    TargetInstrumentSpec(
+        key="synth_lead",
+        label="Synth Lead (Saw / Square / Electronic)",
+        short_label="Synth Lead",
+        gm_program=81,
+        program_range=tuple(range(80, 88)),
+        primary_stem="other",
+        pitch_min=48,
+        pitch_max=108,
+    ),
+    TargetInstrumentSpec(
+        key="synth_pad",
+        label="Synth Pad / Atmosphere",
+        short_label="Synth Pad",
+        gm_program=89,
+        program_range=tuple(range(88, 96)) + tuple(range(16, 24)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=96,
+    ),
+    TargetInstrumentSpec(
+        key="strings",
+        label="Strings & Orchestra",
+        short_label="Strings",
+        gm_program=48,
+        program_range=tuple(range(40, 52)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=100,
+    ),
+    TargetInstrumentSpec(
+        key="brass",
+        label="Brass & Horns",
+        short_label="Brass",
+        gm_program=61,
+        program_range=tuple(range(56, 64)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=92,
+    ),
+    TargetInstrumentSpec(
+        key="winds",
+        label="Flute & Woodwinds",
+        short_label="Woodwinds",
+        gm_program=73,
+        program_range=tuple(range(64, 80)),
+        primary_stem="other",
+        pitch_min=48,
+        pitch_max=102,
+    ),
+    TargetInstrumentSpec(
+        key="vocals",
+        label="Lead Vocals / Melody",
+        short_label="Lead Vocals",
+        gm_program=53,
+        program_range=(52, 53, 54, 55, 100, 101),
+        primary_stem="vocals",
+        pitch_min=43,
+        pitch_max=91,
+    ),
+    TargetInstrumentSpec(
+        key="drums",
+        label="Drum Kit (Acoustic / Electronic)",
+        short_label="Drum Kit",
+        gm_program=0,
+        program_range=(),
+        primary_stem="drums",
+        is_drum=True,
+        pitch_min=27,
+        pitch_max=87,
+    ),
+]
+
+TARGET_BY_KEY: Dict[str, TargetInstrumentSpec] = {s.key: s for s in TARGET_INSTRUMENTS}
+
+INSTRUMENT_PRESETS: Dict[str, List[str]] = {
+    "piano": ["piano"],
+    "electronic": ["synth_lead", "synth_pad", "electric_piano", "bass", "drums"],
+    "band": ["piano", "electric_guitar", "bass", "vocals", "drums"],
+    "orchestra": ["piano", "strings", "brass", "winds", "drums"],
+    "all": [s.key for s in TARGET_INSTRUMENTS],
+}
+
+
+def parse_instrument_selection(spec: Optional[str]) -> List[str]:
+    """Parse comma-separated target instrument keys or preset names (defaults to ['piano'])."""
+    if not spec or not spec.strip():
+        return ["piano"]
+    out: List[str] = []
+    seen = set()
+    for raw in spec.split(","):
+        tok = raw.strip().lower().replace("-", "_").replace(" ", "_")
+        if not tok:
+            continue
+        if tok in INSTRUMENT_PRESETS:
+            for k in INSTRUMENT_PRESETS[tok]:
+                if k not in seen:
+                    seen.add(k)
+                    out.append(k)
+        elif tok in TARGET_BY_KEY and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out or ["piano"]
+
+
+def program_to_instrument_key(program: int, is_drum: bool) -> str:
+    """Map a GM program + drum flag cleanly into a TargetInstrumentSpec key."""
+    if is_drum:
+        return "drums"
+    for spec in TARGET_INSTRUMENTS:
+        if not spec.is_drum and program in spec.program_range:
+            return spec.key
+    return "synth_lead"
+
+
+def _analyze_stem_spectral_brightness(
+    audio_stereo: np.ndarray,
+    sr: int,
+    notes: List[NoteEvent],
+) -> Tuple[float, float]:
+    """Return (spectral_flatness, high_freq_energy_ratio_above_3500hz) around note windows."""
+    if audio_stereo.size == 0 or not notes or sr <= 0:
+        return 0.0, 0.0
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+
+    n_fft = 2048
+    win = np.hanning(n_fft).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    lo_mask = (freqs >= 80.0) & (freqs <= min(12000.0, 0.45 * sr))
+    hi_mask = (freqs >= 3500.0) & (freqs <= min(14000.0, 0.45 * sr))
+
+    flatnesses: List[float] = []
+    hf_ratios: List[float] = []
+    step = max(1, len(notes) // 24)
+    for n in notes[::step][:24]:
+        s_idx = int(max(0, min(len(mono) - n_fft, round(n.start * sr))))
+        if s_idx + n_fft > len(mono):
+            continue
+        seg = mono[s_idx : s_idx + n_fft] * win
+        pwr = np.abs(np.fft.rfft(seg)) ** 2 + 1e-12
+        band = pwr[lo_mask]
+        if band.size == 0:
+            continue
+        total_e = float(np.sum(band))
+        if total_e <= 1e-9:
+            continue
+        geom_mean = math.exp(float(np.mean(np.log(band))))
+        arith_mean = float(np.mean(band))
+        flatnesses.append(geom_mean / max(1e-12, arith_mean))
+        hf_ratios.append(float(np.sum(pwr[hi_mask])) / total_e)
+
+    if not flatnesses:
+        return 0.0, 0.0
+    return float(np.median(flatnesses)), float(np.median(hf_ratios))
+
+
+def refine_electronic_timbre(
+    stems: List[StemTranscription],
+    stem_audio_map: Dict[str, Tuple[np.ndarray, int]],
+) -> None:
+    """Sharpen GM program IDs on isolated stems for bright electronic bass & synth leads."""
+    for st in stems:
+        if st.is_drum or not st.notes:
+            continue
+
+        # Bass: distinguish punchy electronic Synth Bass 1 (GM 38) vs Electric Bass (GM 33)
+        if 32 <= st.program <= 39 and "bass" in stem_audio_map:
+            b_aud, b_sr = stem_audio_map["bass"]
+            flat, hf = _analyze_stem_spectral_brightness(b_aud, b_sr, st.notes)
+            if flat > 0.085 or hf > 0.12:
+                st.program = 38
+                st.name = "Synth Bass"
+
+        # Synth Leads misclassified as Strings/Brass on rapid staccato arpeggio parts in 'other'
+        elif st.program in (48, 56) and "other" in stem_audio_map:
+            durs = sorted(n.end - n.start for n in st.notes)
+            med_dur = durs[len(durs) // 2]
+            avg_pitch = sum(n.pitch for n in st.notes) / len(st.notes)
+            if med_dur < 0.34 and avg_pitch >= 62.0:
+                o_aud, o_sr = stem_audio_map["other"]
+                flat, hf = _analyze_stem_spectral_brightness(o_aud, o_sr, st.notes)
+                if flat > 0.11 and hf > 0.18:
+                    st.program = 81
+                    st.name = "Synth Lead"
+
+
+def arrange_melody_to_target(
+    source_stems: List[StemTranscription],
+    spec: TargetInstrumentSpec,
+) -> Optional[StemTranscription]:
+    """Map melodic/harmonic essence cleanly onto a requested TargetInstrumentSpec."""
+    melodic_notes: List[NoteEvent] = []
+    for st in source_stems:
+        if not st.is_drum:
+            melodic_notes.extend(st.notes)
+    if not melodic_notes:
+        return None
+
+    arranged: List[NoteEvent] = []
+    seen = set()
+    for n in sorted(melodic_notes, key=lambda x: (round(x.start, 2), x.pitch)):
+        p = int(n.pitch)
+        while p < spec.pitch_min:
+            p += 12
+        while p > spec.pitch_max:
+            p -= 12
+        p = max(spec.pitch_min, min(spec.pitch_max, p))
+        k = (round(n.start * 40), p)
+        if k in seen:
+            continue
+        seen.add(k)
+        arranged.append(NoteEvent(start=n.start, end=n.end, pitch=p, velocity=n.velocity))
+
+    return StemTranscription(
+        name=spec.short_label,
+        program=0 if spec.is_drum else spec.gm_program,
+        channel=9 if spec.is_drum else 0,
+        notes=arranged,
+        pedals=[],
+        is_piano=(spec.key == "piano"),
+        is_drum=spec.is_drum,
+    )

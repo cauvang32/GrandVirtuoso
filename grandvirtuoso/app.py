@@ -1582,7 +1582,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             return
 
         dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
-        dlg.set_content_width(500)
+        dlg.set_content_width(540)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.set_margin_top(18)
@@ -1706,9 +1706,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         # AI Mode dropdown
         modes = [
             ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
-            ("Full Song → Piano Only (Demucs 6-Stem + Transkun v2)", "song-piano"),
+            ("Full Song → Chosen Instrument(s) (Piano Default)", "target"),
             ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
-            ("Full Song → All Instruments MIDI (YourMT3+ MoE AI)", "multi"),
+            ("Full Song → All Instruments Ultra-Studio (Stem + YourMT3+ MoE)", "multi"),
         ]
         mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
         mode_lbl.add_css_class("gv-section-label")
@@ -1716,6 +1716,75 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.append(mode_lbl)
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
+
+        # Target Instrument Set List panel (visible when 'target' mode is chosen; Piano checked by default)
+        target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        target_box.set_visible(False)
+
+        t_hdr = Gtk.Label(label="TARGET INSTRUMENT SET LIST (PIANO DEFAULT)")
+        t_hdr.add_css_class("gv-section-label")
+        t_hdr.set_halign(Gtk.Align.START)
+        target_box.append(t_hdr)
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        target_items = [
+            ("piano", "Grand Piano"),
+            ("electric_piano", "Electric Piano"),
+            ("acoustic_guitar", "Acoustic Guitar"),
+            ("electric_guitar", "Electric Guitar"),
+            ("bass", "Bass / Synth Bass"),
+            ("synth_lead", "Synth Lead"),
+            ("synth_pad", "Synth Pad"),
+            ("strings", "Strings / Orch."),
+            ("brass", "Brass / Horns"),
+            ("winds", "Flute / Winds"),
+            ("vocals", "Lead Vocals"),
+            ("drums", "Drum Kit"),
+        ]
+        target_checks: Dict[str, Gtk.CheckButton] = {}
+        t_grid = Gtk.Grid(row_spacing=4, column_spacing=8)
+        for idx, (ikey, ilabel) in enumerate(target_items):
+            cb = Gtk.CheckButton(label=ilabel)
+            cb.set_active(ikey == "piano")
+            target_checks[ikey] = cb
+            t_grid.attach(cb, idx % 3, idx // 3, 1, 1)
+
+        def _apply_preset(keys: List[str]) -> None:
+            kset = set(keys)
+            for k, cb in target_checks.items():
+                cb.set_active(k in kset)
+
+        for p_lbl, p_keys in [
+            ("Piano", ["piano"]),
+            ("Electronic", ["synth_lead", "synth_pad", "electric_piano", "bass", "drums"]),
+            ("Band", ["piano", "electric_guitar", "bass", "vocals", "drums"]),
+            ("Orchestra", ["piano", "strings", "brass", "winds", "drums"]),
+            ("All", [k for k, _ in target_items]),
+        ]:
+            pb = Gtk.Button(label=p_lbl)
+            pb.connect("clicked", lambda _b, ks=p_keys: _apply_preset(ks))
+            preset_row.append(pb)
+
+        target_box.append(preset_row)
+        target_box.append(t_grid)
+
+        arr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        arr_lbl = Gtk.Label(label="Arrange song melody to chosen instrument if absent")
+        arr_lbl.add_css_class("gv-slider-label")
+        arr_lbl.set_hexpand(True)
+        arr_lbl.set_halign(Gtk.Align.START)
+        arrange_sw = Gtk.Switch(active=False)
+        arr_row.append(arr_lbl)
+        arr_row.append(arrange_sw)
+        target_box.append(arr_row)
+
+        box.append(target_box)
+
+        def _on_mode_changed(*_args) -> None:
+            sel_mode = modes[int(mode_dd.get_selected())][1]
+            target_box.set_visible(sel_mode == "target")
+
+        mode_dd.connect("notify::selected", _on_mode_changed)
 
         hw_modes = [
             ("Hardware: Auto (Recommended — System Specs)", "auto"),
@@ -1804,6 +1873,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 cmd.append("--split-hands")
             else:
                 cmd.append("--no-split-hands")
+            if mode_val == "target":
+                chosen_insts = [k for k, cb in target_checks.items() if cb.get_active()] or ["piano"]
+                cmd.extend(["--instruments", ",".join(chosen_insts)])
+                if arrange_sw.get_active():
+                    cmd.append("--arrange")
 
             run_btn.set_sensitive(False)
             choose_in_btn.set_sensitive(False)

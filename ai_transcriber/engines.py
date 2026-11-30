@@ -9,13 +9,20 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .gpu_info import clear_accelerator_cache, resolve_compute_profile
+from .instruments import (
+    TARGET_BY_KEY,
+    arrange_melody_to_target,
+    parse_instrument_selection,
+    program_to_instrument_key,
+    refine_electronic_timbre,
+)
 from .postprocess import (
     NoteEvent,
     PedalEvent,
     StemTranscription,
     reconstruct_velocities_from_audio,
 )
-from .separator import rms_dbfs, separate_stems_htdemucs_6s
+from .separator import rms_dbfs, separate_stems_htdemucs_6s, separate_stems_htdemucs_ft
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BYTEDANCE_CKPT = os.path.join(PROJECT_ROOT, "ai_models", "bytedance_piano_F1_0.9677.pth")
@@ -519,14 +526,8 @@ def _parse_yourmt3_mido(midi_file) -> List[StemTranscription]:
     return stems
 
 
-def transcribe_yourmt3_multi(
-    audio_stereo: np.ndarray,
-    sr: int,
-    device: str = "auto",
-    progress_cb: Optional[Callable[[float, str], None]] = None,
-) -> List[StemTranscription]:
-    """Run ISMIR 2024 YourMT3+ YPTF.MoE+Multi (PS) Transformer for multi-instrument + vocals + drums."""
-    import soxr
+def _load_yourmt3_bundle(profile: Dict[str, object]):
+    """Load YourMT3+ YPTF.MoE+Multi (PS) checkpoint once onto accelerator or CPU."""
     import torch
     from mt3_infer.adapters.yourmt3 import YourMT3Adapter
     from mt3_infer.models.yourmt3.config.vocabulary import program_vocab_presets
@@ -537,14 +538,6 @@ def transcribe_yourmt3_multi(
 
     if not os.path.isfile(YOURMT3_CKPT):
         raise FileNotFoundError(f"YourMT3+ checkpoint missing: {YOURMT3_CKPT}")
-
-    profile = resolve_compute_profile(device)
-    use_dev = profile["torch_device"]
-    dev_lbl = profile["display_label"]
-    bsz = max(1, int(profile["yourmt3_bsz"]))
-
-    if progress_cb:
-        progress_cb(0.20, f"Loading YourMT3+ YPTF.MoE Transformer on {dev_lbl}...")
 
     with _checkpoint_unpickling_module_alias():
         ckpt = torch.load(YOURMT3_CKPT, map_location="cpu", weights_only=False)
@@ -567,27 +560,56 @@ def transcribe_yourmt3_multi(
     model.load_state_dict(sd, strict=True)
     model.midi_output_vocab = program_vocab_presets["gm_ext_plus"]
     model.midi_output_inverse_vocab = create_inverse_vocab(model.midi_output_vocab)
+    del ckpt, sd
 
     adapter = YourMT3Adapter(model_key="yptf_moe_ps")
     adapter.model = model
     adapter._model_loaded = True
 
+    req_dev = profile["torch_device"]
+    bsz = max(1, int(profile["yourmt3_bsz"]))
+    try:
+        model.to(req_dev).eval()
+        adapter.device_str = str(req_dev)
+        active_dev = req_dev
+    except Exception:
+        model.to("cpu").eval()
+        adapter.device_str = "cpu"
+        active_dev = "cpu"
+        bsz = 1
+
+    return model, adapter, active_dev, bsz
+
+
+def _infer_yourmt3_with_bundle(
+    bundle,
+    audio_stereo: np.ndarray,
+    sr: int,
+    profile: Dict[str, object],
+    normalize_quiet: bool = True,
+) -> List[StemTranscription]:
+    """Run one YourMT3+ forward+decode pass reusing a loaded model bundle."""
+    import soxr
+    import torch
+
+    model, adapter, active_dev, bsz = bundle
     mono = (
         0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
         if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
         else audio_stereo.reshape(-1)
     ).astype(np.float32)
-    if sr != 16000:
-        mono_16k = soxr.resample(mono, sr, 16000).astype(np.float32)
-    else:
-        mono_16k = np.ascontiguousarray(mono, dtype=np.float32)
+    if mono.size == 0:
+        return []
 
+    if normalize_quiet:
+        peak = float(np.max(np.abs(mono)))
+        if 0.004 < peak < 0.45:
+            mono = mono * np.float32(min(8.0, 0.55 / peak))
+
+    mono_16k = soxr.resample(mono, sr, 16000).astype(np.float32) if sr != 16000 else np.ascontiguousarray(mono, dtype=np.float32)
     features = adapter.preprocess(mono_16k, sr=16000)
 
-    if progress_cb:
-        progress_cb(0.45, f"Transcribing all instruments, vocals & drums via YourMT3+ MoE on {dev_lbl}...")
-
-    def _run_ymt3(dev, run_bsz: int):
+    def _run_on(dev, run_bsz: int):
         model.to(dev).eval()
         adapter.device_str = str(dev)
         with torch.inference_mode():
@@ -595,27 +617,279 @@ def transcribe_yourmt3_multi(
         return res[0] if isinstance(res, tuple) else res
 
     try:
-        pred_token_arr = _run_ymt3(use_dev, bsz)
+        pred_token_arr = _run_on(active_dev, bsz)
     except Exception:
-        if use_dev != "cpu":
+        if active_dev != "cpu":
             model.to("cpu")
-            clear_accelerator_cache(profile["backend"])
-            pred_token_arr = _run_ymt3("cpu", 1)
+            clear_accelerator_cache(str(profile["backend"]))
+            pred_token_arr = _run_on("cpu", 1)
         else:
             raise
 
     mid_out = adapter.decode(pred_token_arr)
+    del features
+    return _parse_yourmt3_mido(mid_out)
 
-    model.to("cpu")
-    del adapter, model, ckpt, sd, features
-    clear_accelerator_cache(profile["backend"])
+
+def transcribe_yourmt3_multi(
+    audio_stereo: np.ndarray,
+    sr: int,
+    device: str = "auto",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[StemTranscription]:
+    """Single-pass YourMT3+ YPTF.MoE+Multi (PS) Transformer for multi-instrument + vocals + drums."""
+    profile = resolve_compute_profile(device)
+    dev_lbl = str(profile["display_label"])
+    if progress_cb:
+        progress_cb(0.20, f"Loading YourMT3+ YPTF.MoE Transformer on {dev_lbl}...")
+    bundle = _load_yourmt3_bundle(profile)
+    try:
+        if progress_cb:
+            progress_cb(0.45, f"Transcribing all instruments, vocals & drums via YourMT3+ MoE on {dev_lbl}...")
+        stems = _infer_yourmt3_with_bundle(bundle, audio_stereo, sr, profile, normalize_quiet=False)
+    finally:
+        model, adapter, _, _ = bundle
+        model.to("cpu")
+        del adapter, model
+        clear_accelerator_cache(str(profile["backend"]))
 
     if progress_cb:
         progress_cb(0.84, "Parsing tracks & reconstructing acoustic velocities from audio...")
-
-    stems = _parse_yourmt3_mido(mid_out)
     reconstruct_velocities_from_audio(stems, audio_stereo, sr)
     return stems
+
+
+def _merge_stems_by_program(stems: List[StemTranscription]) -> List[StemTranscription]:
+    merged: Dict[Tuple[bool, int], StemTranscription] = {}
+    for st in stems:
+        if not st.notes:
+            continue
+        k = (st.is_drum, 0 if st.is_drum else st.program)
+        if k not in merged:
+            merged[k] = StemTranscription(
+                name=st.name,
+                program=0 if st.is_drum else st.program,
+                channel=9 if st.is_drum else 0,
+                notes=list(st.notes),
+                pedals=list(st.pedals),
+                is_piano=(not st.is_drum and st.program <= 5),
+                is_drum=st.is_drum,
+            )
+        else:
+            merged[k].notes.extend(st.notes)
+            merged[k].pedals.extend(st.pedals)
+
+    out = list(merged.values())
+    for st in out:
+        st.notes.sort(key=lambda n: (n.start, n.pitch))
+    # Order logically: Piano/EP -> Guitars -> Bass -> Electronic/Orchestral -> Vocals -> Drums
+    out.sort(key=lambda s: (1 if s.is_drum else 0, s.program))
+    return out
+
+
+def transcribe_ultra_multi(
+    audio_stereo: np.ndarray,
+    sr: int,
+    device: str = "auto",
+    target_instruments: Optional[List[str]] = None,
+    arrange_to_target: bool = False,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[StemTranscription]:
+    """Ultra-Studio Multi-Stage Pipeline: HTDemucs_ft stem isolation + YourMT3+ MoE + Electronic Timbre Refinement."""
+    profile = resolve_compute_profile(device)
+    dev_lbl = str(profile["display_label"])
+    targets = (
+        parse_instrument_selection(",".join(target_instruments))
+        if target_instruments is not None
+        else None
+    )
+    target_set = set(targets) if targets is not None else None
+
+    # CPU-only full-mix fast path to keep CPU wait times reasonable
+    if profile["tier"] == "cpu" and target_set is None:
+        return transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
+
+    # Determine which HTDemucs_ft stems are required
+    need_drums = (target_set is None) or arrange_to_target or ("drums" in target_set)
+    need_bass = (target_set is None) or arrange_to_target or ("bass" in target_set)
+    need_vocals = (target_set is None) or arrange_to_target or ("vocals" in target_set)
+    other_keys = {
+        "piano", "electric_piano", "acoustic_guitar", "electric_guitar",
+        "synth_lead", "synth_pad", "strings", "brass", "winds",
+    }
+    need_other = (target_set is None) or arrange_to_target or bool(target_set & other_keys)
+
+    if progress_cb:
+        progress_cb(0.16, f"Isolating clean 4-stem ensemble (HTDemucs_ft) on {dev_lbl}...")
+    stems_ft = separate_stems_htdemucs_ft(audio_stereo, sr, device=device)
+
+    if progress_cb:
+        progress_cb(0.38, f"Loading YourMT3+ MoE Transformer on {dev_lbl}...")
+    bundle = _load_yourmt3_bundle(profile)
+
+    collected: List[StemTranscription] = []
+    try:
+        stem_aud_map: Dict[str, Tuple[np.ndarray, int]] = {}
+        got_bass_notes = False
+
+        # 1. Drums stem
+        if need_drums and "drums" in stems_ft:
+            d_aud, d_sr = stems_ft["drums"]
+            if rms_dbfs(d_aud) > -42.0:
+                if progress_cb:
+                    progress_cb(0.46, f"Transcribing isolated Drums on {dev_lbl}...")
+                d_stems = _infer_yourmt3_with_bundle(bundle, d_aud, d_sr, profile)
+                drum_notes = [n for s in d_stems if s.is_drum for n in s.notes]
+                if drum_notes:
+                    ds = StemTranscription(
+                        name="Drum Kit", program=0, channel=9, notes=drum_notes, is_drum=True
+                    )
+                    reconstruct_velocities_from_audio([ds], d_aud, d_sr)
+                    collected.append(ds)
+
+        # 2. Bass stem (electric & synth bass)
+        if need_bass and "bass" in stems_ft:
+            b_aud, b_sr = stems_ft["bass"]
+            if rms_dbfs(b_aud) > -42.0:
+                if progress_cb:
+                    progress_cb(0.56, f"Transcribing isolated Bass / Synth Bass on {dev_lbl}...")
+                stem_aud_map["bass"] = (b_aud, b_sr)
+                b_stems = _infer_yourmt3_with_bundle(bundle, b_aud, b_sr, profile)
+                raw_bass = sorted(
+                    [n for s in b_stems if not s.is_drum for n in s.notes if 24 <= n.pitch <= 64],
+                    key=lambda x: x.start,
+                )
+                mono_bass: List[NoteEvent] = []
+                for bn in raw_bass:
+                    if mono_bass and bn.start < mono_bass[-1].end:
+                        mono_bass[-1].end = max(mono_bass[-1].start + 0.03, bn.start - 0.008)
+                    mono_bass.append(bn)
+                if mono_bass:
+                    got_bass_notes = True
+                    bs = StemTranscription(
+                        name="Electric Bass", program=33, channel=0, notes=mono_bass, is_drum=False
+                    )
+                    refine_electronic_timbre([bs], stem_aud_map)
+                    reconstruct_velocities_from_audio([bs], b_aud, b_sr)
+                    collected.append(bs)
+
+        # 3. Other melodic/harmonic stem (Piano, EP, Guitar, Synth Lead/Pad, Strings, Brass, Winds)
+        if need_other and "other" in stems_ft:
+            o_aud, o_sr = stems_ft["other"]
+            if rms_dbfs(o_aud) > -44.0:
+                if progress_cb:
+                    progress_cb(0.68, f"Transcribing Piano, Synths, Guitars & Orchestra on {dev_lbl}...")
+                stem_aud_map["other"] = (o_aud, o_sr)
+                o_stems = _infer_yourmt3_with_bundle(bundle, o_aud, o_sr, profile)
+                kept_other: List[StemTranscription] = []
+                for s in o_stems:
+                    if s.is_drum:
+                        continue
+                    # Avoid duplicating bass if dedicated bass stem succeeded cleanly
+                    if got_bass_notes and (32 <= s.program <= 39):
+                        continue
+                    kept_other.append(s)
+                if kept_other:
+                    refine_electronic_timbre(kept_other, stem_aud_map)
+                    reconstruct_velocities_from_audio(kept_other, o_aud, o_sr)
+                    collected.extend(kept_other)
+
+        # 4. Vocals / Lead melody stem
+        if need_vocals and "vocals" in stems_ft:
+            v_aud, v_sr = stems_ft["vocals"]
+            if rms_dbfs(v_aud) > -38.0:
+                if progress_cb:
+                    progress_cb(0.80, f"Transcribing isolated Vocals / Lead on {dev_lbl}...")
+                v_stems = _infer_yourmt3_with_bundle(bundle, v_aud, v_sr, profile)
+                v_notes: List[NoteEvent] = []
+                for s in v_stems:
+                    if s.is_drum:
+                        continue
+                    if s.program in (52, 53, 54, 55, 100, 101):
+                        v_notes.extend(s.notes)
+                if not v_notes:
+                    # Fallback to dominant melodic line from vocals stem
+                    v_notes = [
+                        n for s in v_stems if not s.is_drum for n in s.notes if 43 <= n.pitch <= 91
+                    ]
+                if v_notes:
+                    vs = StemTranscription(
+                        name="Lead Vocals", program=53, channel=0, notes=v_notes, is_drum=False
+                    )
+                    reconstruct_velocities_from_audio([vs], v_aud, v_sr)
+                    collected.append(vs)
+    finally:
+        model, adapter, _, _ = bundle
+        model.to("cpu")
+        del adapter, model
+        clear_accelerator_cache(str(profile["backend"]))
+
+    if progress_cb:
+        progress_cb(0.88, "Finalizing multi-instrument arrangement...")
+
+    merged = _merge_stems_by_program(collected)
+    if not merged:
+        # Resilient fallback to full-mix YourMT3+ pass
+        merged = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
+
+    if target_set is None:
+        return merged
+
+    matched = [s for s in merged if program_to_instrument_key(s.program, s.is_drum) in target_set]
+    if arrange_to_target and targets is not None:
+        present_keys = {program_to_instrument_key(s.program, s.is_drum) for s in matched}
+        for k in targets:
+            if k not in present_keys:
+                spec = TARGET_BY_KEY.get(k)
+                if spec is not None and not spec.is_drum:
+                    arr = arrange_melody_to_target(merged, spec)
+                    if arr is not None and arr.notes:
+                        matched.append(arr)
+    return matched
+
+
+def transcribe_target_instruments(
+    audio_stereo: np.ndarray,
+    sr: int,
+    target_instruments: Optional[List[str]] = None,
+    arrange_to_target: bool = False,
+    device: str = "auto",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[StemTranscription]:
+    """Extract chosen target instrument(s) from a full mix (Piano default with dedicated 6-stem + Transkun v2)."""
+    targets = parse_instrument_selection(",".join(target_instruments) if target_instruments else "piano")
+    profile = resolve_compute_profile(device)
+    dev_lbl = str(profile["display_label"])
+
+    if targets == ["piano"]:
+        if progress_cb:
+            progress_cb(0.18, f"Isolating Piano stem (HTDemucs 6-Stem) on {dev_lbl}...")
+        sep6 = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
+        p_aud, p_sr = sep6["piano"]
+        if rms_dbfs(p_aud) > -44.0:
+            if progress_cb:
+                progress_cb(0.62, f"Transcribing Piano with Transkun v2 on {dev_lbl}...")
+            st = transcribe_transkun_v2(p_aud, p_sr, device=device)
+            if len(st.notes) >= 12 or not arrange_to_target:
+                return [st]
+        # Arrange full-song melodic essence to Piano if mix lacked acoustic piano or user requested arrangement
+        return transcribe_ultra_multi(
+            audio_stereo,
+            sr,
+            device=device,
+            target_instruments=["piano"],
+            arrange_to_target=True,
+            progress_cb=progress_cb,
+        )
+
+    return transcribe_ultra_multi(
+        audio_stereo,
+        sr,
+        device=device,
+        target_instruments=targets,
+        arrange_to_target=arrange_to_target,
+        progress_cb=progress_cb,
+    )
 
 
 def transcribe_multi_instrument(
@@ -624,9 +898,9 @@ def transcribe_multi_instrument(
     device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
-    """Transcribe full multi-instrument mix (YourMT3+ YPTF.MoE+Multi, Demucs fallback)."""
+    """Transcribe full multi-instrument mix (Ultra-Studio Stem + YourMT3+ MoE, Demucs fallback)."""
     if os.path.isfile(YOURMT3_CKPT):
-        stems = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
+        stems = transcribe_ultra_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
         if stems:
             return stems
 

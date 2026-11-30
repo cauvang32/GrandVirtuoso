@@ -17,9 +17,11 @@ if PROJECT_ROOT not in sys.path:
 from ai_transcriber.engines import (  # noqa: E402
     transcribe_ensemble,
     transcribe_multi_instrument,
+    transcribe_target_instruments,
     transcribe_transkun_v2,
 )
 from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile  # noqa: E402
+from ai_transcriber.instruments import parse_instrument_selection  # noqa: E402
 from ai_transcriber.postprocess import (  # noqa: E402
     StemTranscription,
     clean_notes,
@@ -45,6 +47,8 @@ def run_transcription(
     split_hands: bool = True,
     clean_level: str = "balanced",
     device: str = "auto",
+    instruments: str = "piano",
+    arrange: bool = False,
     json_progress: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -79,13 +83,25 @@ def run_transcription(
         _emit(json_progress, 0.25, f"Running Transkun v2 Transformer on {dev_lbl}...")
         st = transcribe_transkun_v2(audio_stereo, sr, device=device)
         stems = [st]
+    elif mode == "target":
+        targets = parse_instrument_selection(instruments)
+        stems = transcribe_target_instruments(
+            audio_stereo,
+            sr,
+            target_instruments=targets,
+            arrange_to_target=arrange,
+            device=device,
+            progress_cb=lambda p, msg: _emit(json_progress, p, msg),
+        )
     elif mode == "song-piano":
-        _emit(json_progress, 0.18, f"Isolating Piano stem via Meta HTDemucs_6s on {dev_lbl}...")
-        sep = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
-        p_audio, p_sr = sep["piano"]
-        _emit(json_progress, 0.62, f"Transcribing isolated Piano with Transkun v2 on {dev_lbl}...")
-        st = transcribe_transkun_v2(p_audio, p_sr, device=device)
-        stems = [st]
+        stems = transcribe_target_instruments(
+            audio_stereo,
+            sr,
+            target_instruments=["piano"],
+            arrange_to_target=arrange,
+            device=device,
+            progress_cb=lambda p, msg: _emit(json_progress, p, msg),
+        )
     elif mode == "ensemble":
         st = transcribe_ensemble(
             audio_stereo,
@@ -142,9 +158,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("output_midi", nargs="?", help="Output MIDI path (.mid)")
     parser.add_argument(
         "--mode",
-        choices=["solo", "song-piano", "ensemble", "multi"],
+        choices=["solo", "target", "song-piano", "ensemble", "multi"],
         default="solo",
         help="Transcription pipeline mode (default: solo)",
+    )
+    parser.add_argument(
+        "--instruments",
+        default="piano",
+        help="Comma-separated target instruments or preset ('piano', 'electronic', 'band', 'orchestra', 'all')",
+    )
+    parser.add_argument(
+        "--arrange",
+        action="store_true",
+        default=False,
+        help="Arrange song melody onto selected target instrument(s) if absent in mix",
     )
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
@@ -174,6 +201,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             split_hands=args.split_hands,
             clean_level=args.clean,
             device=args.device,
+            instruments=args.instruments,
+            arrange=args.arrange,
             json_progress=args.json_progress,
         )
         return 0

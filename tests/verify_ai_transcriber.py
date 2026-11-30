@@ -257,6 +257,152 @@ def main() -> int:
         assert os.path.isfile(band_pdf) and os.path.getsize(band_pdf) > 10000, "Failed multi-instrument Sheet PDF"
         print(f"  Full-Band Sheet PDF OK ({os.path.getsize(band_pdf)//1024} KB)")
 
+        # 7. Dense 172 BPM Electronic-Orchestral Anime-Style Benchmark (Blue Archive PV style)
+        print("\n=== 7. Dense 172 BPM Electronic-Orchestral Mix (Ultra-Studio HTDemucs_ft + YourMT3+ MoE) ===")
+        elec_events: List[MidiEvent] = []
+        gt_elec_mel: List[Tuple[float, int]] = []
+        elec_events.append(MidiEvent(0.0, 0, 0xC0, 81, 0))   # Ch 0: Saw Synth Lead
+        elec_events.append(MidiEvent(0.0, 1, 0xC1, 4, 0))    # Ch 1: Electric Piano
+        elec_events.append(MidiEvent(0.0, 2, 0xC2, 30, 0))   # Ch 2: Distortion Guitar
+        elec_events.append(MidiEvent(0.0, 3, 0xC3, 38, 0))   # Ch 3: Synth Bass 1
+        elec_events.append(MidiEvent(0.0, 4, 0xC4, 48, 0))   # Ch 4: Strings
+
+        # 172 BPM => 1 beat = 0.3488s, 1 bar = 1.3953s -> 10 bars ~ 14.0s
+        step_16 = 60.0 / 172.0 / 4.0
+        step_8 = 60.0 / 172.0 / 2.0
+        beat_sec = 60.0 / 172.0
+        progs = [
+            (41, [65, 69, 72]),  # F
+            (43, [67, 71, 74]),  # G
+            (40, [64, 67, 71]),  # Em
+            (45, [69, 72, 76]),  # Am
+        ]
+        lead_arp = [76, 79, 81, 84, 81, 79, 76, 74]
+        for bar in range(10):
+            tb = bar * 4.0 * beat_sec
+            b_root, triad = progs[bar % 4]
+            # Strings sustain bar chord
+            for p in triad:
+                elec_events.append(MidiEvent(tb, 4, 0x94, p, 70))
+                elec_events.append(MidiEvent(tb + 3.8 * beat_sec, 4, 0x84, p, 0))
+            # Electric piano syncopated chords
+            for b in (0.0, 1.5, 3.0):
+                tep = tb + b * beat_sec
+                for p in triad[:2]:
+                    elec_events.append(MidiEvent(tep, 1, 0x91, p, 82))
+                    elec_events.append(MidiEvent(tep + 0.45 * beat_sec, 1, 0x81, p, 0))
+            # Driving Synth Bass on 8ths
+            for s8 in range(8):
+                tbs = tb + s8 * step_8
+                pb = b_root + (12 if s8 % 2 == 1 else 0)
+                elec_events.append(MidiEvent(tbs, 3, 0x93, pb, 102 if s8 % 2 == 0 else 86))
+                elec_events.append(MidiEvent(tbs + step_8 * 0.85, 3, 0x83, pb, 0))
+                gt_elec_mel.append((tbs, pb))
+            # Bright Saw Synth Lead 8th arpeggios
+            for s8 in range(8):
+                tl = tb + s8 * step_8
+                pl = lead_arp[s8 % len(lead_arp)]
+                elec_events.append(MidiEvent(tl, 0, 0x90, pl, 98))
+                elec_events.append(MidiEvent(tl + step_8 * 0.82, 0, 0x80, pl, 0))
+                gt_elec_mel.append((tl, pl))
+            # Distortion Guitar power chords on 1 & 3
+            for bd in (0.0, 2.0):
+                tdg = tb + bd * beat_sec
+                for pg in (b_root + 12, b_root + 19):
+                    elec_events.append(MidiEvent(tdg, 2, 0x92, pg, 92))
+                    elec_events.append(MidiEvent(tdg + 1.5 * beat_sec, 2, 0x82, pg, 0))
+            # Dense 16th Electronic Drums: kick on beats, snare 2/4, 16th hats
+            for s16 in range(16):
+                td = tb + s16 * step_16
+                elec_events.append(MidiEvent(td, 5, 0x99, 42, 74 if s16 % 2 == 0 else 54))
+                elec_events.append(MidiEvent(td + 0.06, 5, 0x89, 42, 0))
+                if s16 % 4 == 0:
+                    elec_events.append(MidiEvent(td, 5, 0x99, 36, 112))
+                    elec_events.append(MidiEvent(td + 0.08, 5, 0x89, 36, 0))
+                if s16 in (4, 12):
+                    elec_events.append(MidiEvent(td, 5, 0x99, 38, 108))
+                    elec_events.append(MidiEvent(td + 0.08, 5, 0x89, 38, 0))
+
+        elec_events.sort(key=lambda e: e.time_sec)
+        elec_mp3 = os.path.join(tmpd, "dense_electronic.mp3")
+        eng4 = EngineBridge()
+        try:
+            eng4.load_soundfonts(gm_sfs[0][1], piano_sfs[0][1])
+            eng4.set_dsp_config(ACOUSTIC_PRESETS["Recital Room"])
+            eng4.load_events(elec_events, 14.5)
+            eng4.export_audio(elec_mp3, "mp3")
+        finally:
+            eng4.destroy()
+
+        elec_mid = os.path.join(tmpd, "dense_electronic_AI.mid")
+        t0 = time.perf_counter()
+        subprocess.run([AI_CLI, elec_mp3, elec_mid, "--mode", "multi", "--device", "auto"], check=True)
+        dt_elec = time.perf_counter() - t0
+        pm_elec = parse_midi(elec_mid)
+
+        e_vels = [n.velocity for n in pm_elec.notes]
+        e_vel_std = statistics.pstdev(e_vels) if len(e_vels) >= 2 else 0.0
+        has_e_drum = any(t.channel == 9 for t in pm_elec.tracks)
+        has_e_bass = any(t.channel != 9 and 32 <= t.program <= 39 for t in pm_elec.tracks)
+        mel_e_est = [n for n in pm_elec.notes if n.channel != 9]
+        matched_e = 0
+        used_e = set()
+        for t_ref, p_ref in gt_elec_mel:
+            for j, en in enumerate(mel_e_est):
+                if j not in used_e and en.pitch == p_ref and abs(en.start - t_ref) <= 0.090:
+                    used_e.add(j)
+                    matched_e += 1
+                    break
+        e_recall = matched_e / max(1, len(gt_elec_mel))
+        print(
+            f"  Ultra-Studio Dense Electronic ({dt_elec:.2f}s): notes={len(pm_elec.notes)}, "
+            f"tracks={[(t.name, t.program, t.channel, t.note_count) for t in pm_elec.tracks]}, "
+            f"vel_std={e_vel_std:.2f}, mel_recall={e_recall:.3f}, bpm={pm_elec.initial_bpm}"
+        )
+        assert len(pm_elec.tracks) >= 4, f"Expected >= 4 tracks on dense electronic mix, got {len(pm_elec.tracks)}"
+        assert has_e_drum, "Expected Channel 9 Drums in dense electronic transcription!"
+        assert has_e_bass, "Expected Bass / Synth Bass in dense electronic transcription!"
+        assert e_vel_std >= 5.0, f"Expected dynamic velocities, got {e_vel_std:.2f}"
+        assert e_recall >= 0.45, f"Dense electronic melodic recall too low: {e_recall:.3f}"
+
+        # 8. Target Instrument Set List Tests
+        print("\n=== 8. Testing Target Instrument Set List (--mode target --instruments ...) ===")
+        # 8a. Default Piano extraction from dense mix
+        t_piano_mid = os.path.join(tmpd, "target_piano.mid")
+        subprocess.run(
+            [AI_CLI, elec_mp3, t_piano_mid, "--mode", "target", "--instruments", "piano", "--arrange", "--device", "auto"],
+            check=True,
+        )
+        pm_tp = parse_midi(t_piano_mid)
+        assert len(pm_tp.notes) > 15 and all(t.channel != 9 and t.program <= 15 for t in pm_tp.tracks), (
+            f"Target piano tracks unexpected: {[(t.name, t.program, t.channel) for t in pm_tp.tracks]}"
+        )
+        print(f"  - Target 'piano': {len(pm_tp.notes)} notes, tracks={[(t.name, t.program) for t in pm_tp.tracks]}")
+
+        # 8b. Electronic subset: bass + drums
+        t_sub_mid = os.path.join(tmpd, "target_bass_drums.mid")
+        subprocess.run(
+            [AI_CLI, elec_mp3, t_sub_mid, "--mode", "target", "--instruments", "bass,drums", "--device", "auto"],
+            check=True,
+        )
+        pm_ts = parse_midi(t_sub_mid)
+        assert any(t.channel == 9 for t in pm_ts.tracks), "Missing drums in bass,drums target!"
+        assert any(32 <= t.program <= 39 for t in pm_ts.tracks), "Missing bass in bass,drums target!"
+        assert not any(t.channel != 9 and t.program <= 5 for t in pm_ts.tracks), "Unexpected piano in bass,drums target!"
+        print(f"  - Target 'bass,drums': {len(pm_ts.notes)} notes, tracks={[(t.name, t.program, t.channel) for t in pm_ts.tracks]}")
+
+        # 8c. Arrange solo piano clip into Electric Guitar (even though piano_mp3 has no guitar)
+        t_arr_mid = os.path.join(tmpd, "target_arranged_eguitar.mid")
+        subprocess.run(
+            [AI_CLI, piano_mp3, t_arr_mid, "--mode", "target", "--instruments", "electric_guitar", "--arrange", "--device", "auto"],
+            check=True,
+        )
+        pm_ta = parse_midi(t_arr_mid)
+        assert len(pm_ta.notes) > 20 and any(28 <= t.program <= 31 for t in pm_ta.tracks), (
+            f"Expected arranged Electric Guitar (prog 30), got {[(t.name, t.program) for t in pm_ta.tracks]}"
+        )
+        print(f"  - Target 'electric_guitar --arrange': {len(pm_ta.notes)} notes, tracks={[(t.name, t.program) for t in pm_ta.tracks]}")
+
     print("\nALL GPU / AUTO AI TRANSCRIPTION CHECKS PASSED!")
     return 0
 

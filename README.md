@@ -12,8 +12,9 @@ An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively 
 
 ### 2. AI Audio → MIDI Transcriber (`ai_transcriber/`)
 - **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend selection across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on your system's VRAM and RAM.
-  - **Solo / Dual-AI Piano**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** ensemble (`--mode solo`, `--mode ensemble`) plus **HTDemucs 6-stem** piano isolation (`--mode song-piano`).
-  - **Full-Song Multi-Instrument + Vocals + Drums (`--mode multi`)**: **YourMT3+ `YPTF.MoE+Multi (PS)`** (Mixture-of-Experts Perceiver-TF Transformer) with STFT **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** BPM detection, and GM percussion Channel 9 separation.
+  - **Solo / Dual-AI Piano**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** ensemble (`--mode solo`, `--mode ensemble`).
+  - **Full Song → Chosen Instrument(s) (`--mode target`, Piano Default)**: Select any target instrument subset from a 12-instrument set list (**Grand Piano**, **Electric Piano**, **Acoustic/Electric Guitar**, **Bass / Synth Bass**, **Synth Lead**, **Synth Pad**, **Strings**, **Brass**, **Winds**, **Vocals**, **Drum Kit**), with optional melodic arrangement (`--arrange`) when an instrument isn't naturally in the mix.
+  - **Ultra-Studio Multi-Instrument + Vocals + Drums (`--mode multi`)**: Fine-tuned **HTDemucs_ft** 4-stem ensemble separation followed by **YourMT3+ `YPTF.MoE+Multi (PS)`** Mixture-of-Experts Transformer inference per active stem, **STFT Electronic Timbre Refinement** (`Synth Bass` / `Synth Lead`), **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** BPM tracking, and Channel 9 Drum separation.
 - **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, preserves drum hits, smooths sustain pedals, and assigns tracks cleanly by GM program.
 
 ### 3. Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
@@ -38,9 +39,11 @@ python3 grandvirtuoso.py
 
 ### Command-Line Tools
 ```bash
-# Transcribe solo piano or full-band multi-instrument mix to MIDI (Auto GPU / iGPU / CPU)
+# Transcribe solo piano, chosen target instrument(s), or full-band electronic/orchestral mix (Auto GPU / iGPU / CPU)
 grandvirtuoso-ai song.mp3 song.mid --mode solo --device auto
-grandvirtuoso-ai full_band_song.mp3 song_multi.mid --mode multi --device auto
+grandvirtuoso-ai song.mp3 piano.mid --mode target --instruments piano --arrange --device auto
+grandvirtuoso-ai electronic_song.mp3 synth_bass_drums.mid --mode target --instruments synth_lead,bass,drums --device auto
+grandvirtuoso-ai electronic_song.mp3 full_multi.mid --mode multi --device auto
 
 # Engrave playable sheet music PDF (+ editable .musicxml)
 grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml

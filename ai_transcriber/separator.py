@@ -60,13 +60,14 @@ def rms_dbfs(audio: np.ndarray) -> float:
     return 20.0 * math.log10(max(1e-6, rms))
 
 
-def separate_stems_htdemucs_6s(
+def _separate_demucs_model(
+    model_name: str,
     audio_stereo: np.ndarray,
     sr: int,
     device: str = "auto",
     shifts: Optional[int] = None,
 ) -> Dict[str, Tuple[np.ndarray, int]]:
-    """Separate stereo audio into 6 stems ('drums','bass','other','vocals','guitar','piano') on GPU/iGPU/CPU."""
+    """Shared Demucs separation runner across GPU / Integrated GPU / CPU profiles."""
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
@@ -75,7 +76,14 @@ def separate_stems_htdemucs_6s(
     n_shifts = int(profile["demucs_shifts"]) if shifts is None else int(shifts)
     use_dev = profile["torch_device"]
 
-    model = get_model("htdemucs_6s")
+    try:
+        model = get_model(model_name)
+    except Exception:
+        if model_name == "htdemucs_ft":
+            model = get_model("htdemucs")
+        else:
+            raise
+
     model_sr = int(model.samplerate)
     if sr != model_sr:
         import scipy.signal as sps
@@ -129,3 +137,23 @@ def separate_stems_htdemucs_6s(
     clear_accelerator_cache(profile["backend"])
 
     return result
+
+
+def separate_stems_htdemucs_ft(
+    audio_stereo: np.ndarray,
+    sr: int,
+    device: str = "auto",
+    shifts: Optional[int] = None,
+) -> Dict[str, Tuple[np.ndarray, int]]:
+    """Separate stereo audio into 4 clean stems ('drums','bass','other','vocals') via fine-tuned HTDemucs_ft."""
+    return _separate_demucs_model("htdemucs_ft", audio_stereo, sr, device=device, shifts=shifts)
+
+
+def separate_stems_htdemucs_6s(
+    audio_stereo: np.ndarray,
+    sr: int,
+    device: str = "auto",
+    shifts: Optional[int] = None,
+) -> Dict[str, Tuple[np.ndarray, int]]:
+    """Separate stereo audio into 6 stems ('drums','bass','other','vocals','guitar','piano') on GPU/iGPU/CPU."""
+    return _separate_demucs_model("htdemucs_6s", audio_stereo, sr, device=device, shifts=shifts)
