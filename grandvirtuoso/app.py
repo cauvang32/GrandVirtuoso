@@ -6,6 +6,7 @@ import json
 import os
 import random
 import subprocess
+import sys
 import threading
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -33,7 +34,12 @@ from .piano_visualizer import PianoVisualizer, StereoVuMeter  # noqa: E402
 
 STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.css")
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
-AI_PYTHON = os.path.join(PROJECT_ROOT, "ai_venv", "bin", "python")
+_AI_VENV_PY = (
+    os.path.join(PROJECT_ROOT, "ai_venv", "Scripts", "python.exe")
+    if sys.platform == "win32"
+    else os.path.join(PROJECT_ROOT, "ai_venv", "bin", "python")
+)
+AI_PYTHON = _AI_VENV_PY if os.path.isfile(_AI_VENV_PY) else sys.executable
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
 SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
 

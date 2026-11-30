@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -14,7 +16,14 @@ from .quantizer import LilyItem, MeasureVoices
 from .theory import KeyInfo, midi_to_lily_pitch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LILYPOND_BIN = os.path.join(PROJECT_ROOT, "vendor", "lilypond", "bin", "lilypond")
+_VENDOR_LILYPOND = os.path.join(
+    PROJECT_ROOT,
+    "vendor",
+    "lilypond",
+    "bin",
+    "lilypond.exe" if sys.platform == "win32" else "lilypond",
+)
+LILYPOND_BIN = _VENDOR_LILYPOND if os.path.isfile(_VENDOR_LILYPOND) else (shutil.which("lilypond") or _VENDOR_LILYPOND)
 
 
 @dataclass

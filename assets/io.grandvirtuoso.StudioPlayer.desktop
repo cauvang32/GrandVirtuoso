@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GrandVirtuoso Studio
+GenericName=Offline Piano & Instrument MIDI Workstation
+Comment=Studio-Grade Concert Piano, VST3/CLAP, RTX 4060 AI & Playable Sheet Music Studio
+Exec=grandvirtuoso %F
+TryExec=grandvirtuoso
+Icon=io.grandvirtuoso.StudioPlayer
+Terminal=false
+NoDisplay=false
+Categories=AudioVideo;Audio;Music;Midi;Player;
+Keywords=MIDI;Piano;Grand;Music;Player;SoundFont;VST3;CLAP;Sheet;
+MimeType=audio/midi;audio/x-midi;
+StartupNotify=true
+StartupWMClass=io.grandvirtuoso.StudioPlayer

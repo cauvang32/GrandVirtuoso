@@ -11,9 +11,11 @@ soundfonts/
 plugins/
 vendor/
 
-# Compiled native shared libraries
+# Compiled native shared libraries & release packages
 engine/*.so
+engine/*.dll
 engine/*.o
+dist/
 
 # Rendered audio, temporary MIDI, & generated sheet music
 *.wav

@@ -19,8 +19,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <dirent.h>
-#include <dlfcn.h>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,24 +42,44 @@ DEF_CLASS_IID(IMidiMapping)
 } // namespace Steinberg
 
 inline std::string gv_vst3_resolve_so(const std::string& bundle_or_so) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path p(bundle_or_so);
+#ifdef _WIN32
+    if (fs::is_regular_file(p, ec)) {
+        return bundle_or_so;
+    }
+    fs::path win_dir = p / "Contents" / "x86_64-win";
+    if (fs::is_directory(win_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(win_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".vst3") return entry.path().string();
+        }
+        for (const auto& entry : fs::directory_iterator(win_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".dll") return entry.path().string();
+        }
+    }
+    return "";
+#else
     if (bundle_or_so.size() >= 3 &&
         bundle_or_so.compare(bundle_or_so.size() - 3, 3, ".so") == 0) {
         return bundle_or_so;
     }
-    std::string dir = bundle_or_so + "/Contents/x86_64-linux";
-    DIR* d = opendir(dir.c_str());
-    if (!d) return "";
-    std::string found;
-    struct dirent* ent = nullptr;
-    while ((ent = readdir(d)) != nullptr) {
-        std::string fn = ent->d_name;
-        if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, ".so") == 0) {
-            found = dir + "/" + fn;
-            break;
+    fs::path lin_dir = p / "Contents" / "x86_64-linux";
+    if (fs::is_directory(lin_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(lin_dir, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".so") {
+                return entry.path().string();
+            }
         }
     }
-    closedir(d);
-    return found;
+    return "";
+#endif
 }
 
 inline std::string gv_tchar_to_utf8(const Steinberg::Vst::TChar* str, int max_chars = 128) {
@@ -109,27 +128,42 @@ inline Steinberg::IPluginFactory* gv_vst3_acquire(const std::string& so_path) {
         return it->second.factory;
     }
 
-    void* h = dlopen(so_path.c_str(), RTLD_LOCAL | RTLD_LAZY);
+    void* h = gv_dlopen(so_path.c_str());
     if (!h) return nullptr;
 
-    auto mod_entry = reinterpret_cast<bool (*)(void*)>(dlsym(h, "ModuleEntry"));
-    auto mod_exit = reinterpret_cast<bool (*)()>(dlsym(h, "ModuleExit"));
+#ifdef _WIN32
+    auto init_dll = reinterpret_cast<bool (*)()>(gv_dlsym(h, "InitDll"));
+    auto exit_dll = reinterpret_cast<bool (*)()>(gv_dlsym(h, "ExitDll"));
+#endif
+    auto mod_entry = reinterpret_cast<bool (*)(void*)>(gv_dlsym(h, "ModuleEntry"));
+    auto mod_exit = reinterpret_cast<bool (*)()>(gv_dlsym(h, "ModuleExit"));
     auto get_factory = reinterpret_cast<Steinberg::IPluginFactory* (*)()>(
-        dlsym(h, "GetPluginFactory"));
+        gv_dlsym(h, "GetPluginFactory"));
 
     if (!get_factory) {
-        dlclose(h);
+        gv_dlclose(h);
         return nullptr;
     }
-    if (mod_entry && !mod_entry(h)) {
-        dlclose(h);
-        return nullptr;
+    if (mod_entry) {
+        if (!mod_entry(h)) {
+            gv_dlclose(h);
+            return nullptr;
+        }
     }
+#ifdef _WIN32
+    else if (init_dll) {
+        if (!init_dll()) {
+            gv_dlclose(h);
+            return nullptr;
+        }
+        if (!mod_exit) mod_exit = exit_dll;
+    }
+#endif
 
     Steinberg::IPluginFactory* factory = get_factory();
     if (!factory) {
         if (mod_exit) mod_exit();
-        dlclose(h);
+        gv_dlclose(h);
         return nullptr;
     }
 
@@ -152,7 +186,7 @@ inline void gv_vst3_release(const std::string& so_path) {
             it->second.module_exit();
         }
         if (it->second.handle) {
-            dlclose(it->second.handle);
+            gv_dlclose(it->second.handle);
         }
         mods.erase(it);
     }

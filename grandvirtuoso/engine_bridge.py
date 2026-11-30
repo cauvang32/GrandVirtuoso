@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -13,10 +14,21 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .midi_parser import MidiEvent
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE_LIB_PATH = os.path.join(PROJECT_ROOT, "engine", "libgrandvirtuoso_engine.so")
+if sys.platform == "win32":
+    _dll_primary = os.path.join(PROJECT_ROOT, "engine", "grandvirtuoso_engine.dll")
+    _dll_alt = os.path.join(PROJECT_ROOT, "engine", "libgrandvirtuoso_engine.dll")
+    ENGINE_LIB_PATH = _dll_primary if os.path.isfile(_dll_primary) else _dll_alt
+    CONFIG_PATH = os.path.join(
+        os.environ.get("APPDATA", os.path.expanduser("~")),
+        "GrandVirtuoso",
+        "settings.json",
+    )
+else:
+    ENGINE_LIB_PATH = os.path.join(PROJECT_ROOT, "engine", "libgrandvirtuoso_engine.so")
+    CONFIG_PATH = os.path.expanduser("~/.config/grandvirtuoso/settings.json")
+
 SOUNDFONTS_DIR = os.path.join(PROJECT_ROOT, "soundfonts")
 PLUGINS_DIR = os.path.join(PROJECT_ROOT, "plugins")
-CONFIG_PATH = os.path.expanduser("~/.config/grandvirtuoso/settings.json")
 
 
 class GvMidiEvent(ctypes.Structure):
@@ -225,6 +237,7 @@ def discover_soundfonts() -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]
     """Return (piano_soundfonts, gm_soundfonts) as [(display_name, path), ...]."""
     search_dirs = [
         SOUNDFONTS_DIR,
+        os.path.expanduser("~/Documents/SoundFonts"),
         os.path.expanduser("~/.local/share/soundfonts"),
         "/usr/share/sounds/sf2",
         "/usr/share/soundfonts",
@@ -285,6 +298,16 @@ class EngineBridge:
     def __init__(self) -> None:
         if not os.path.isfile(ENGINE_LIB_PATH):
             raise FileNotFoundError(f"Native engine library not found: {ENGINE_LIB_PATH}")
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            for dll_dir in (
+                os.path.dirname(ENGINE_LIB_PATH),
+                os.path.join(sys.prefix, "bin"),
+            ):
+                if os.path.isdir(dll_dir):
+                    try:
+                        os.add_dll_directory(dll_dir)
+                    except OSError:
+                        pass
         self._lib = ctypes.CDLL(ENGINE_LIB_PATH)
         self._setup_signatures()
         self._ctx = self._lib.gv_create()
@@ -574,11 +597,23 @@ def discover_plugins(engine: EngineBridge) -> Tuple[List[PluginEntry], List[Plug
         os.path.join(PLUGINS_DIR, "vst3"),
         os.path.expanduser("~/.clap"),
         os.path.expanduser("~/.vst3"),
-        "/usr/local/lib/clap",
-        "/usr/local/lib/vst3",
-        "/usr/lib/clap",
-        "/usr/lib/vst3",
     ]
+    if sys.platform == "win32":
+        common_pf = os.environ.get("COMMONPROGRAMFILES", r"C:\Program Files\Common Files")
+        local_app = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+        search_dirs.extend([
+            os.path.join(common_pf, "VST3"),
+            os.path.join(common_pf, "CLAP"),
+            os.path.join(local_app, "Programs", "Common", "VST3"),
+            os.path.join(local_app, "Programs", "Common", "CLAP"),
+        ])
+    else:
+        search_dirs.extend([
+            "/usr/local/lib/clap",
+            "/usr/local/lib/vst3",
+            "/usr/lib/clap",
+            "/usr/lib/vst3",
+        ])
     candidate_paths: List[str] = []
     seen_paths = set()
     for d in search_dirs:
@@ -592,7 +627,7 @@ def discover_plugins(engine: EngineBridge) -> Tuple[List[PluginEntry], List[Plug
             if low.endswith(".clap") and os.path.isfile(full):
                 seen_paths.add(full)
                 candidate_paths.append(full)
-            elif low.endswith(".vst3") and os.path.isdir(full):
+            elif low.endswith(".vst3") and (os.path.isdir(full) or os.path.isfile(full)):
                 seen_paths.add(full)
                 candidate_paths.append(full)
 

@@ -74,7 +74,8 @@ def verify_wav_audio(wav_path: str) -> dict:
 
 def main() -> int:
     print("=== 1. Discovering SoundFonts ===")
-    sfs, gm_path = discover_soundfonts()
+    sfs, gm_sfs = discover_soundfonts()
+    gm_path = gm_sfs[0][1] if gm_sfs else sfs[0][1]
     for label, path in sfs:
         sz_mb = os.path.getsize(path) / (1024 * 1024)
         print(f"  SoundFont: {label} -> {path} ({sz_mb:.1f} MB)")

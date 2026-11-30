@@ -1,0 +1,167 @@
+name: Build Linux AppImage & Windows Portable
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux-appimage:
+    name: Linux x86_64 AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & GTK4 runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl wget file g++ git \
+            libfluidsynth3 libpulse0 \
+            python3 python3-gi python3-gi-cairo \
+            gir1.2-gtk-4.0 gir1.2-adw-1 \
+            desktop-file-utils
+
+      - name: Fetch CLAP & VST3 SDK headers
+        run: ./engine/fetch_sdks.sh
+
+      - name: Build native C++ engine (libgrandvirtuoso_engine.so)
+        run: ./engine/build.sh
+
+      - name: Verify C++ engine & GTK4/desktop entry
+        run: |
+          desktop-file-validate assets/io.grandvirtuoso.StudioPlayer.desktop
+          python3 -c "
+          from grandvirtuoso.engine_bridge import EngineBridge
+          import gi
+          gi.require_version('Gtk', '4.0')
+          gi.require_version('Adw', '1')
+          from gi.repository import Gtk, Adw
+          e = EngineBridge()
+          e.destroy()
+          print('Linux EngineBridge + GTK4/Adw verified OK')
+          "
+
+      - name: Build Linux AppImage
+        run: |
+          ./packaging/build_appimage.sh
+          test -s dist/GrandVirtuoso-Linux-x86_64.AppImage
+          file dist/GrandVirtuoso-Linux-x86_64.AppImage
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrandVirtuoso-Linux-AppImage
+          path: dist/GrandVirtuoso-Linux-x86_64.AppImage
+
+  windows-portable:
+    name: Windows x64 Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain & GTK4 + FluidSynth
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-fluidsynth
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-gobject
+            mingw-w64-ucrt-x86_64-python-cairo
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+
+      - name: Fetch CLAP & VST3 SDK headers
+        run: ./engine/fetch_sdks.sh
+
+      - name: Build native C++ engine (grandvirtuoso_engine.dll)
+        run: ./engine/build_windows.sh
+
+      - name: Smoke-test Windows DLL & GTK4 bindings
+        run: |
+          python3 -c "
+          from grandvirtuoso.engine_bridge import EngineBridge
+          import gi
+          gi.require_version('Gtk', '4.0')
+          gi.require_version('Adw', '1')
+          from gi.repository import Gtk, Adw
+          e = EngineBridge()
+          e.destroy()
+          print('Windows EngineBridge + GTK4/Adw verified OK')
+          "
+
+      - name: Build Windows x64 portable zip
+        run: ./packaging/build_windows_portable.sh
+
+      - name: Verify portable bundle & archive contents
+        run: |
+          test -s dist/GrandVirtuoso-Windows-x64.zip
+          PKG_WIN="$(cygpath -m "$PWD/dist/GrandVirtuoso-Windows-x64")"
+          PATH="$PWD/dist/GrandVirtuoso-Windows-x64/ucrt64/bin:$PWD/dist/GrandVirtuoso-Windows-x64/engine:/c/Windows/System32" \
+          PYTHONHOME="$PKG_WIN/ucrt64" \
+          PYTHONPATH="$PKG_WIN" \
+          GI_TYPELIB_PATH="$PKG_WIN/ucrt64/lib/girepository-1.0" \
+          "$PWD/dist/GrandVirtuoso-Windows-x64/ucrt64/bin/python.exe" -c "
+          from grandvirtuoso.engine_bridge import EngineBridge
+          import gi
+          gi.require_version('Gtk', '4.0')
+          gi.require_version('Adw', '1')
+          from gi.repository import Gtk, Adw
+          e = EngineBridge()
+          e.destroy()
+          print('Portable Windows bundle self-contained check OK')
+          "
+          python3 -c "
+          import zipfile
+          with zipfile.ZipFile('dist/GrandVirtuoso-Windows-x64.zip') as zf:
+              names = set(zf.namelist())
+          for req in (
+              'GrandVirtuoso-Windows-x64/GrandVirtuoso.bat',
+              'GrandVirtuoso-Windows-x64/GrandVirtuoso.vbs',
+              'GrandVirtuoso-Windows-x64/engine/grandvirtuoso_engine.dll',
+              'GrandVirtuoso-Windows-x64/ucrt64/bin/python.exe',
+          ):
+              assert req in names, f'Missing in zip: {req}'
+          print('Zip manifest OK:', len(names), 'files')
+          "
+
+      - name: Upload Windows Portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrandVirtuoso-Windows-Portable
+          path: dist/GrandVirtuoso-Windows-x64.zip
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-appimage, windows-portable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/GrandVirtuoso-Linux-AppImage/GrandVirtuoso-Linux-x86_64.AppImage
+            artifacts/GrandVirtuoso-Windows-Portable/GrandVirtuoso-Windows-x64.zip

@@ -1,12 +1,12 @@
 #pragma once
 
+#include "fluid_abi.h"
 #include <clap/clap.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -56,15 +56,15 @@ inline const clap_plugin_entry_t* gv_clap_acquire(const std::string& path) {
         it->second.refcount++;
         return it->second.entry;
     }
-    void* h = dlopen(path.c_str(), RTLD_LOCAL | RTLD_LAZY);
+    void* h = gv_dlopen(path.c_str());
     if (!h) return nullptr;
-    auto* entry = reinterpret_cast<const clap_plugin_entry_t*>(dlsym(h, "clap_entry"));
+    auto* entry = reinterpret_cast<const clap_plugin_entry_t*>(gv_dlsym(h, "clap_entry"));
     if (!entry || !entry->init || !entry->get_factory) {
-        dlclose(h);
+        gv_dlclose(h);
         return nullptr;
     }
     if (!entry->init(path.c_str())) {
-        dlclose(h);
+        gv_dlclose(h);
         return nullptr;
     }
     mods[path] = ClapSharedModule{h, entry, 1};
@@ -82,7 +82,7 @@ inline void gv_clap_release(const std::string& path) {
             it->second.entry->deinit();
         }
         if (it->second.handle) {
-            dlclose(it->second.handle);
+            gv_dlclose(it->second.handle);
         }
         mods.erase(it);
     }

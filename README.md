@@ -59,13 +59,33 @@ grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standa
 
 ## Verification
 ```bash
+python3 tests/verify_engine.py
+python3 tests/verify_v2.py
 ./ai_venv/bin/python tests/verify_ai_transcriber.py
 ./ai_venv/bin/python tests/verify_sheet_engraver.py
 ```
 
-## Pushing to GitHub
-Large binary assets (`soundfonts/`, `plugins/`, `vendor/`, `ai_venv/`, `ai_models/`, compiled `.so`, and media/PDFs) are excluded automatically via `.gitignore`.
+## GitHub Builds (Linux AppImage & Windows x64)
+Every push or PR to `main` automatically builds both desktop packages via GitHub Actions ([.github/workflows/build.yml](.github/workflows/build.yml)):
+- **Linux x86_64 AppImage**: `GrandVirtuoso-Linux-x86_64.AppImage` (via `packaging/build_appimage.sh`)
+- **Windows x64 Portable**: `GrandVirtuoso-Windows-x64.zip` with WinMM native audio, GTK4/Libadwaita, FluidSynth, & VST3/CLAP host (via `packaging/build_windows_portable.sh`)
+
+To build locally:
+```bash
+# Linux AppImage
+./engine/build.sh && ./packaging/build_appimage.sh
+
+# Windows x64 Portable (inside MSYS2 UCRT64 shell)
+./engine/build_windows.sh && ./packaging/build_windows_portable.sh
+```
+
+## Pushing to GitHub & Creating a Release
+Large binary assets (`soundfonts/`, `plugins/`, `vendor/`, `ai_venv/`, `ai_models/`, `dist/`, compiled `.so`/`.dll`, and media/PDFs) are excluded automatically via `.gitignore`.
 ```bash
 git remote add origin https://github.com/<your-username>/GrandVirtuoso.git
 git push -u origin main
+
+# Optional: trigger an automated GitHub Release with AppImage + Windows x64 ZIP attached
+git tag v1.0.0
+git push origin v1.0.0
 ```

@@ -599,22 +599,8 @@ static void sum_instrument_plugins(PluginSlot& global_inst, std::vector<TrackPlu
 }
 
 static void audio_thread_main(GvEngine* eng) {
-    pa_sample_spec spec{};
-    spec.format = GV_PA_SAMPLE_FLOAT32LE;
-    spec.rate = static_cast<uint32_t>(GV_SAMPLE_RATE);
-    spec.channels = 2;
-
-    pa_buffer_attr attr{};
-    attr.maxlength = static_cast<uint32_t>(-1);
-    attr.tlength = static_cast<uint32_t>(GV_AUDIO_BLOCK_FRAMES * 6 * 2 * sizeof(float));
-    attr.prebuf = static_cast<uint32_t>(-1);
-    attr.minreq = static_cast<uint32_t>(-1);
-    attr.fragsize = static_cast<uint32_t>(-1);
-
-    int err = 0;
-    pa_simple* pa = eng->abi.pa_simple_new(
-        nullptr, "GrandVirtuoso", GV_PA_STREAM_PLAYBACK, nullptr,
-        "Concert Piano Audio", &spec, nullptr, &attr, &err);
+    GvAudioOut audio_out;
+    audio_out.open(&eng->abi, static_cast<uint32_t>(GV_SAMPLE_RATE), GV_AUDIO_BLOCK_FRAMES);
 
     std::array<float, GV_AUDIO_BLOCK_FRAMES> buf_l{};
     std::array<float, GV_AUDIO_BLOCK_FRAMES> buf_r{};
@@ -708,32 +694,25 @@ static void audio_thread_main(GvEngine* eng) {
             update_telemetry(eng, peak_l, peak_r, rms_l, rms_r);
         }
 
-        if (pa) {
+        if (audio_out.is_open()) {
             for (int i = 0; i < GV_AUDIO_BLOCK_FRAMES; ++i) {
                 interleaved[i * 2] = buf_l[i];
                 interleaved[i * 2 + 1] = buf_r[i];
             }
-            if (eng->abi.pa_simple_write(pa, interleaved.data(),
-                                         interleaved.size() * sizeof(float), &err) < 0) {
-                eng->abi.pa_simple_free(pa);
-                pa = eng->abi.pa_simple_new(
-                    nullptr, "GrandVirtuoso", GV_PA_STREAM_PLAYBACK, nullptr,
-                    "Concert Piano Audio", &spec, nullptr, &attr, &err);
+            if (!audio_out.write_interleaved(interleaved.data(), GV_AUDIO_BLOCK_FRAMES)) {
+                audio_out.open(&eng->abi, static_cast<uint32_t>(GV_SAMPLE_RATE), GV_AUDIO_BLOCK_FRAMES);
             }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
 
-    if (pa) {
-        eng->abi.pa_simple_drain(pa, &err);
-        eng->abi.pa_simple_free(pa);
-    }
+    audio_out.close();
 }
 
 extern "C" {
 
-void* gv_create() {
+GV_API void* gv_create() {
     auto* eng = new GvEngine();
     if (!eng->abi.init()) {
         delete eng;
@@ -763,7 +742,7 @@ void* gv_create() {
     return eng;
 }
 
-void gv_destroy(void* ctx) {
+GV_API void gv_destroy(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     eng->quit_flag.store(true);
@@ -777,7 +756,7 @@ void gv_destroy(void* ctx) {
     delete eng;
 }
 
-int gv_load_soundfonts(void* ctx, const char* gm_sf_path, const char* piano_sf_path) {
+GV_API int gv_load_soundfonts(void* ctx, const char* gm_sf_path, const char* piano_sf_path) {
     if (!ctx) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -792,7 +771,7 @@ int gv_load_soundfonts(void* ctx, const char* gm_sf_path, const char* piano_sf_p
     return ok ? 0 : -1;
 }
 
-int gv_set_piano_soundfont(void* ctx, const char* piano_sf_path) {
+GV_API int gv_set_piano_soundfont(void* ctx, const char* piano_sf_path) {
     if (!ctx || !piano_sf_path) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -806,7 +785,7 @@ int gv_set_piano_soundfont(void* ctx, const char* piano_sf_path) {
     return ok ? 0 : -1;
 }
 
-int gv_set_gm_soundfont(void* ctx, const char* gm_sf_path) {
+GV_API int gv_set_gm_soundfont(void* ctx, const char* gm_sf_path) {
     if (!ctx || !gm_sf_path) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -820,7 +799,7 @@ int gv_set_gm_soundfont(void* ctx, const char* gm_sf_path) {
     return ok ? 0 : -1;
 }
 
-void gv_set_force_piano(void* ctx, int enabled) {
+GV_API void gv_set_force_piano(void* ctx, int enabled) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -834,7 +813,7 @@ void gv_set_force_piano(void* ctx, int enabled) {
     }
 }
 
-int gv_inspect_plugin(const char* path, GvPluginInfo* out_arr, int max_count) {
+GV_API int gv_inspect_plugin(const char* path, GvPluginInfo* out_arr, int max_count) {
     if (!path || !out_arr || max_count <= 0) return 0;
     std::string low = path;
     for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -848,7 +827,7 @@ int gv_inspect_plugin(const char* path, GvPluginInfo* out_arr, int max_count) {
     return 0;
 }
 
-int gv_set_master_fx(void* ctx, const char* path, int plugin_index) {
+GV_API int gv_set_master_fx(void* ctx, const char* path, int plugin_index) {
     if (!ctx) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -860,21 +839,21 @@ int gv_set_master_fx(void* ctx, const char* path, int plugin_index) {
     return ok ? 0 : -1;
 }
 
-int gv_master_fx_param_count(void* ctx) {
+GV_API int gv_master_fx_param_count(void* ctx) {
     if (!ctx) return 0;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     return eng->master_fx.get_param_count();
 }
 
-int gv_master_fx_param_info(void* ctx, int idx, GvParamInfo* out) {
+GV_API int gv_master_fx_param_info(void* ctx, int idx, GvParamInfo* out) {
     if (!ctx || !out) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     return eng->master_fx.get_param_info(idx, *out) ? 0 : -1;
 }
 
-void gv_master_fx_set_param(void* ctx, uint32_t param_id, double val) {
+GV_API void gv_master_fx_set_param(void* ctx, uint32_t param_id, double val) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -889,7 +868,7 @@ static PluginSlot* find_track_slot_locked(GvEngine* eng, int track) {
     return nullptr;
 }
 
-int gv_set_track_plugin(void* ctx, int track, const char* path, int plugin_index) {
+GV_API int gv_set_track_plugin(void* ctx, int track, const char* path, int plugin_index) {
     if (!ctx) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -934,7 +913,7 @@ int gv_set_track_plugin(void* ctx, int track, const char* path, int plugin_index
     return 0;
 }
 
-int gv_track_plugin_param_count(void* ctx, int track) {
+GV_API int gv_track_plugin_param_count(void* ctx, int track) {
     if (!ctx) return 0;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -942,7 +921,7 @@ int gv_track_plugin_param_count(void* ctx, int track) {
     return sl ? sl->get_param_count() : 0;
 }
 
-int gv_track_plugin_param_info(void* ctx, int track, int idx, GvParamInfo* out) {
+GV_API int gv_track_plugin_param_info(void* ctx, int track, int idx, GvParamInfo* out) {
     if (!ctx || !out) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -950,7 +929,7 @@ int gv_track_plugin_param_info(void* ctx, int track, int idx, GvParamInfo* out) 
     return (sl && sl->get_param_info(idx, *out)) ? 0 : -1;
 }
 
-void gv_track_plugin_set_param(void* ctx, int track, uint32_t param_id, double val) {
+GV_API void gv_track_plugin_set_param(void* ctx, int track, uint32_t param_id, double val) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -958,7 +937,7 @@ void gv_track_plugin_set_param(void* ctx, int track, uint32_t param_id, double v
     if (sl) sl->set_param_value(param_id, val);
 }
 
-int gv_load_events(void* ctx, const GvMidiEvent* events, int count, double duration_sec) {
+GV_API int gv_load_events(void* ctx, const GvMidiEvent* events, int count, double duration_sec) {
     if (!ctx) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -977,7 +956,7 @@ int gv_load_events(void* ctx, const GvMidiEvent* events, int count, double durat
     return 0;
 }
 
-void gv_play(void* ctx) {
+GV_API void gv_play(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -988,7 +967,7 @@ void gv_play(void* ctx) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_pause(void* ctx) {
+GV_API void gv_pause(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1008,7 +987,7 @@ void gv_pause(void* ctx) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_stop(void* ctx) {
+GV_API void gv_stop(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1017,7 +996,7 @@ void gv_stop(void* ctx) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_seek(void* ctx, double sec) {
+GV_API void gv_seek(void* ctx, double sec) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1025,14 +1004,14 @@ void gv_seek(void* ctx, double sec) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_set_loop(void* ctx, int enabled) {
+GV_API void gv_set_loop(void* ctx, int enabled) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->loop_enabled = (enabled != 0);
 }
 
-void gv_set_ab_loop(void* ctx, int enabled, double a_sec, double b_sec) {
+GV_API void gv_set_ab_loop(void* ctx, int enabled, double a_sec, double b_sec) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1041,28 +1020,28 @@ void gv_set_ab_loop(void* ctx, int enabled, double a_sec, double b_sec) {
     eng->ab_end = std::max(eng->ab_start, b_sec);
 }
 
-void gv_set_tempo_scale(void* ctx, double scale) {
+GV_API void gv_set_tempo_scale(void* ctx, double scale) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->tempo_scale = std::clamp(scale, 0.25, 2.0);
 }
 
-void gv_set_transpose(void* ctx, int semitones) {
+GV_API void gv_set_transpose(void* ctx, int semitones) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->transpose = std::clamp(semitones, -12, 12);
 }
 
-void gv_set_track_mute(void* ctx, int track, int muted) {
+GV_API void gv_set_track_mute(void* ctx, int track, int muted) {
     if (!ctx || track < 0 || track >= GV_MAX_TRACKS) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->track_mute[track] = (muted != 0);
 }
 
-void gv_set_track_solo(void* ctx, int track, int soloed) {
+GV_API void gv_set_track_solo(void* ctx, int track, int soloed) {
     if (!ctx || track < 0 || track >= GV_MAX_TRACKS) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1074,7 +1053,7 @@ void gv_set_track_solo(void* ctx, int track, int soloed) {
     eng->any_solo = any;
 }
 
-void gv_clear_track_states(void* ctx) {
+GV_API void gv_clear_track_states(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1083,7 +1062,7 @@ void gv_clear_track_states(void* ctx) {
     eng->any_solo = false;
 }
 
-void gv_set_dsp_params(void* ctx, const GvDspParams* params) {
+GV_API void gv_set_dsp_params(void* ctx, const GvDspParams* params) {
     if (!ctx || !params) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1091,7 +1070,7 @@ void gv_set_dsp_params(void* ctx, const GvDspParams* params) {
     eng->live_dsp.set_params(*params);
 }
 
-void gv_live_note_on(void* ctx, int pitch, int vel) {
+GV_API void gv_live_note_on(void* ctx, int pitch, int vel) {
     if (!ctx || pitch < 0 || pitch > 127) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1106,7 +1085,7 @@ void gv_live_note_on(void* ctx, int pitch, int vel) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_live_note_off(void* ctx, int pitch) {
+GV_API void gv_live_note_off(void* ctx, int pitch) {
     if (!ctx || pitch < 0 || pitch > 127) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1120,7 +1099,7 @@ void gv_live_note_off(void* ctx, int pitch) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_live_sustain(void* ctx, int down) {
+GV_API void gv_live_sustain(void* ctx, int down) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -1135,15 +1114,15 @@ void gv_live_sustain(void* ctx, int down) {
     update_telemetry(eng, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void gv_get_state(void* ctx, GvEngineState* out) {
+GV_API void gv_get_state(void* ctx, GvEngineState* out) {
     if (!ctx || !out) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> slk(eng->state_mu);
     *out = eng->telemetry;
 }
 
-int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sample,
-                  GvProgressCb cb, void* user_data) {
+GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sample,
+                         GvProgressCb cb, void* user_data) {
     if (!ctx || !out_wav_path) return -1;
     auto* eng = static_cast<GvEngine*>(ctx);
 
