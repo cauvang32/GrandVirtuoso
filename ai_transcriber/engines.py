@@ -9,11 +9,24 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .postprocess import NoteEvent, PedalEvent, StemTranscription
+from .postprocess import (
+    NoteEvent,
+    PedalEvent,
+    StemTranscription,
+    reconstruct_velocities_from_audio,
+)
 from .separator import rms_dbfs, separate_stems_htdemucs_6s
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BYTEDANCE_CKPT = os.path.join(PROJECT_ROOT, "ai_models", "bytedance_piano_F1_0.9677.pth")
+YOURMT3_CKPT = os.path.join(
+    PROJECT_ROOT,
+    "ai_models",
+    "mt3",
+    "yourmt3",
+    "mc13_256_g4_all_v7_mt3f_sqr_rms_moe_wf4_n8k2_silu_rope_rp_b80_ps2",
+    "model.ckpt",
+)
 
 
 def _pick_device(requested: str) -> str:
@@ -340,13 +353,243 @@ def _extract_poly_spectral_fallback(audio_stereo: np.ndarray, sr: int) -> List[N
     return notes
 
 
+_YOURMT3_INST_NAMES: Dict[int, str] = {
+    0: "Grand Piano",
+    2: "Electric Piano",
+    8: "Chromatic Percussion",
+    16: "Organ",
+    24: "Acoustic Guitar",
+    30: "Electric Guitar",
+    33: "Electric Bass",
+    48: "Strings & Ensemble",
+    52: "Backing Vocals",
+    53: "Lead Vocals",
+    56: "Brass Section",
+    64: "Sax & Reeds",
+    72: "Flute & Winds",
+    80: "Synth Lead",
+    88: "Synth Pad",
+}
+
+
+def _remap_yourmt3_program(program: int, is_drum: bool) -> Tuple[int, str]:
+    if is_drum:
+        return 0, "Drum Kit"
+    if program == 100:
+        return 53, "Lead Vocals"
+    if program == 101:
+        return 52, "Backing Vocals"
+    if program in _YOURMT3_INST_NAMES:
+        return program, _YOURMT3_INST_NAMES[program]
+    try:
+        from grandvirtuoso.midi_parser import GM_INSTRUMENTS
+
+        if 0 <= program < len(GM_INSTRUMENTS):
+            return program, GM_INSTRUMENTS[program]
+    except Exception:
+        pass
+    return max(0, min(127, program)), f"Instrument {program}"
+
+
+def _parse_yourmt3_mido(midi_file) -> List[StemTranscription]:
+    """Convert YourMT3 mido.MidiFile into grouped StemTranscriptions with exact seconds timing."""
+    ppq = max(1, int(getattr(midi_file, "ticks_per_beat", 480)))
+
+    # Collect global tempo changes sorted by tick
+    tempo_changes: List[Tuple[int, int]] = [(0, 500000)]
+    for trk in midi_file.tracks:
+        abs_tk = 0
+        for msg in trk:
+            abs_tk += msg.time
+            if msg.type == "set_tempo":
+                tempo_changes.append((abs_tk, int(msg.tempo)))
+    tempo_changes.sort(key=lambda x: x[0])
+
+    # Precompute cumulative seconds at each tempo segment boundary
+    tempo_segs: List[Tuple[int, float, int]] = []  # (tick, sec, tempo_us)
+    cur_tk = 0
+    cur_sec = 0.0
+    cur_tempo = 500000
+    for tk, tmp in tempo_changes:
+        if tk > cur_tk:
+            cur_sec += ((tk - cur_tk) / ppq) * (cur_tempo / 1_000_000.0)
+            cur_tk = tk
+        cur_tempo = tmp
+        tempo_segs.append((cur_tk, cur_sec, cur_tempo))
+
+    def tick_to_sec(target_tk: int) -> float:
+        seg_tk, seg_sec, seg_tmp = tempo_segs[0]
+        for tk, sec, tmp in tempo_segs:
+            if tk <= target_tk:
+                seg_tk, seg_sec, seg_tmp = tk, sec, tmp
+            else:
+                break
+        return seg_sec + ((target_tk - seg_tk) / ppq) * (seg_tmp / 1_000_000.0)
+
+    # Group notes cleanly by (is_drum, canonical_program)
+    grouped: Dict[Tuple[bool, int], List[NoteEvent]] = defaultdict(list)
+
+    for trk in midi_file.tracks:
+        trk_name_low = (getattr(trk, "name", "") or "").lower()
+        trk_is_drum_hint = "drum" in trk_name_low
+        ch_prog: Dict[int, int] = defaultdict(lambda: 0)
+        active: Dict[Tuple[int, int], List[Tuple[float, int]]] = defaultdict(list)
+
+        abs_tk = 0
+        for msg in trk:
+            abs_tk += msg.time
+            if not hasattr(msg, "channel"):
+                continue
+            ch = int(msg.channel)
+            if msg.type == "program_change":
+                ch_prog[ch] = int(msg.program)
+            elif msg.type == "note_on" and msg.velocity > 0:
+                t_sec = tick_to_sec(abs_tk)
+                active[(ch, int(msg.note))].append((t_sec, int(msg.velocity)))
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                key = (ch, int(msg.note))
+                if active.get(key):
+                    t_start, vel = active[key].pop(0)
+                    t_end = tick_to_sec(abs_tk)
+                    is_drum = (ch == 9) or trk_is_drum_hint
+                    raw_prog = 0 if is_drum else ch_prog[ch]
+                    remapped_prog, _ = _remap_yourmt3_program(raw_prog, is_drum)
+                    if is_drum:
+                        t_end = max(t_start + 0.05, t_end)
+                    elif t_end <= t_start + 0.01:
+                        t_end = t_start + 0.05
+                    grouped[(is_drum, remapped_prog)].append(
+                        NoteEvent(start=t_start, end=t_end, pitch=int(msg.note), velocity=vel)
+                    )
+
+        # Close any hanging notes gracefully
+        end_sec = tick_to_sec(abs_tk)
+        for (ch, pitch), opens in active.items():
+            is_drum = (ch == 9) or trk_is_drum_hint
+            raw_prog = 0 if is_drum else ch_prog[ch]
+            remapped_prog, _ = _remap_yourmt3_program(raw_prog, is_drum)
+            for t_start, vel in opens:
+                t_end = max(t_start + 0.05, min(t_start + 1.5, end_sec))
+                grouped[(is_drum, remapped_prog)].append(
+                    NoteEvent(start=t_start, end=t_end, pitch=pitch, velocity=vel)
+                )
+
+    total_all = sum(len(v) for v in grouped.values())
+    stems: List[StemTranscription] = []
+    for (is_drum, prog), notes in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        if not notes:
+            continue
+        if not is_drum:
+            if len(notes) < 5:
+                continue
+            if total_all >= 200 and len(notes) < 10 and (len(notes) / float(total_all)) < 0.008:
+                continue
+        _, label = _remap_yourmt3_program(prog, is_drum)
+        notes.sort(key=lambda n: (n.start, n.pitch))
+        stems.append(
+            StemTranscription(
+                name=label,
+                program=0 if is_drum else prog,
+                channel=9 if is_drum else 0,
+                notes=notes,
+                pedals=[],
+                is_piano=(not is_drum and prog <= 5),
+                is_drum=is_drum,
+            )
+        )
+    return stems
+
+
+def transcribe_yourmt3_multi(
+    audio_stereo: np.ndarray,
+    sr: int,
+    device: str = "cuda",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[StemTranscription]:
+    """Run ISMIR 2024 YourMT3+ YPTF.MoE+Multi (PS) Transformer for multi-instrument + vocals + drums."""
+    import soxr
+    import torch
+    from mt3_infer.adapters.yourmt3 import YourMT3Adapter
+    from mt3_infer.models.yourmt3.config.vocabulary import program_vocab_presets
+    from mt3_infer.models.yourmt3.inference_loader import _checkpoint_unpickling_module_alias
+    from mt3_infer.models.yourmt3.model.ymt3 import YourMT3
+    from mt3_infer.models.yourmt3.utils.task_manager import TaskManager
+    from mt3_infer.models.yourmt3.utils.utils import create_inverse_vocab
+
+    if not os.path.isfile(YOURMT3_CKPT):
+        raise FileNotFoundError(f"YourMT3+ checkpoint missing: {YOURMT3_CKPT}")
+
+    use_dev = _pick_device(device)
+    if progress_cb:
+        progress_cb(0.20, "Loading YourMT3+ YPTF.MoE Mixture-of-Experts Transformer on RTX 4060...")
+
+    with _checkpoint_unpickling_module_alias():
+        ckpt = torch.load(YOURMT3_CKPT, map_location="cpu", weights_only=False)
+
+    hp = ckpt["hyper_parameters"]
+    tm = TaskManager(task_name="mc13_full_plus_256")
+    model = YourMT3(
+        audio_cfg=hp.get("audio_cfg"),
+        model_cfg=hp.get("model_cfg"),
+        shared_cfg=hp.get("shared_cfg"),
+        task_manager=tm,
+        eval_vocab=hp.get("eval_vocab"),
+        eval_drum_vocab=hp.get("eval_drum_vocab"),
+        eval_subtask_key=hp.get("eval_subtask_key", "default"),
+        onset_tolerance=hp.get("onset_tolerance", 0.05),
+        write_output_vocab=hp.get("write_output_vocab"),
+    )
+    # Strip training-only PitchShift augment buffers while keeping strict inference weight verification
+    sd = {k: v for k, v in ckpt["state_dict"].items() if not k.startswith("pitchshift.")}
+    model.load_state_dict(sd, strict=True)
+    model.midi_output_vocab = program_vocab_presets["gm_ext_plus"]
+    model.midi_output_inverse_vocab = create_inverse_vocab(model.midi_output_vocab)
+    model.to(use_dev).eval()
+
+    adapter = YourMT3Adapter(model_key="yptf_moe_ps")
+    adapter.model = model
+    adapter.device_str = use_dev
+    adapter._model_loaded = True
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+    if sr != 16000:
+        mono_16k = soxr.resample(mono, sr, 16000).astype(np.float32)
+    else:
+        mono_16k = np.ascontiguousarray(mono, dtype=np.float32)
+
+    if progress_cb:
+        progress_cb(0.45, "Transcribing all instruments, vocals & drums via YourMT3+ MoE on RTX 4060...")
+
+    mid_out = adapter.transcribe(mono_16k, sr=16000)
+
+    model.to("cpu")
+    del adapter, model, ckpt, sd
+    _clear_cuda(use_dev)
+
+    if progress_cb:
+        progress_cb(0.84, "Parsing tracks & reconstructing acoustic velocities from audio...")
+
+    stems = _parse_yourmt3_mido(mid_out)
+    reconstruct_velocities_from_audio(stems, audio_stereo, sr)
+    return stems
+
+
 def transcribe_multi_instrument(
     audio_stereo: np.ndarray,
     sr: int,
     device: str = "cuda",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
-    """Separate song into 6 stems via HTDemucs_6s and transcribe each non-silent instrument on CUDA."""
+    """Transcribe full multi-instrument mix (YourMT3+ YPTF.MoE+Multi on RTX 4060, Demucs fallback)."""
+    if os.path.isfile(YOURMT3_CKPT):
+        stems = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
+        if stems:
+            return stems
+
     if progress_cb:
         progress_cb(0.14, "Separating 6 instrument stems with Meta HTDemucs on RTX 4060...")
     stems = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)

@@ -33,17 +33,62 @@ class StemTranscription:
     notes: List[NoteEvent] = field(default_factory=list)
     pedals: List[PedalEvent] = field(default_factory=list)
     is_piano: bool = False
+    is_drum: bool = False
 
 
-def clean_notes(notes: List[NoteEvent], clean_level: str = "balanced") -> List[NoteEvent]:
+def clean_notes(
+    notes: List[NoteEvent],
+    clean_level: str = "balanced",
+    is_drum: bool = False,
+) -> List[NoteEvent]:
     """Filter ghost artifacts, harmonic overtone bleed, micro-glitches, and overlaps."""
     if not notes:
         return []
 
+    if is_drum:
+        valid = [
+            NoteEvent(
+                start=max(0.0, float(n.start)),
+                end=max(float(n.start) + 0.05, float(n.end)),
+                pitch=max(0, min(127, int(n.pitch))),
+                velocity=max(1, min(127, int(n.velocity))),
+            )
+            for n in notes
+            if 27 <= int(n.pitch) <= 87 and float(n.end) > float(n.start) + 0.008
+        ]
+        valid.sort(key=lambda n: (n.start, n.pitch))
+        if clean_level == "off":
+            return valid
+
+        min_vel = 16 if clean_level == "balanced" else 22
+        filtered = [n for n in valid if n.velocity >= min_vel]
+        deduped: List[NoteEvent] = []
+        last_by_pitch: Dict[int, int] = {}
+        for n in filtered:
+            pi = last_by_pitch.get(n.pitch)
+            if pi is not None and (n.start - deduped[pi].start) < 0.025:
+                if n.velocity > deduped[pi].velocity:
+                    deduped[pi] = n
+                continue
+            last_by_pitch[n.pitch] = len(deduped)
+            deduped.append(n)
+
+        # Clamp overlaps cleanly while ensuring every drum hit is >= 0.05s
+        last_idx_p: Dict[int, int] = {}
+        for i, n in enumerate(deduped):
+            n.end = max(n.start + 0.05, n.end)
+            pi = last_idx_p.get(n.pitch)
+            if pi is not None:
+                prev = deduped[pi]
+                if prev.end > n.start - 0.005:
+                    prev.end = max(prev.start + 0.020, n.start - 0.005)
+            last_idx_p[n.pitch] = i
+        return deduped
+
     valid = [
         NoteEvent(
             start=max(0.0, float(n.start)),
-            end=max(float(n.start) + 0.015, float(n.end)),
+            end=min(float(n.start) + 8.0, max(float(n.start) + 0.015, float(n.end))),
             pitch=max(0, min(127, int(n.pitch))),
             velocity=max(1, min(127, int(n.velocity))),
         )
@@ -230,6 +275,112 @@ def _build_track(
     return trk
 
 
+def _norm_db_to_vel(
+    raw_db: np.ndarray,
+    lo_vel: int,
+    hi_vel: int,
+    default_frac: float = 0.65,
+) -> List[int]:
+    if raw_db.size == 0:
+        return []
+    if raw_db.size < 3:
+        frac = np.full(raw_db.shape, default_frac, dtype=np.float32)
+    else:
+        p10 = float(np.percentile(raw_db, 10.0))
+        p95 = float(np.percentile(raw_db, 95.0))
+        span = p95 - p10
+        if span < 1.5:
+            frac = np.clip(0.55 + (raw_db - float(np.median(raw_db))) * 0.08, 0.25, 0.90)
+        else:
+            frac = np.clip((raw_db - p10) / span, 0.0, 1.0)
+    span_v = float(hi_vel - lo_vel)
+    return [max(1, min(127, int(round(lo_vel + float(f) * span_v)))) for f in frac]
+
+
+def reconstruct_velocities_from_audio(
+    stems: List[StemTranscription],
+    audio_stereo: np.ndarray,
+    sr: int,
+) -> None:
+    """Reconstruct expressive MIDI note velocities from STFT harmonic/drum onset energy."""
+    if not stems or audio_stereo.size == 0 or sr <= 0:
+        return
+    if not any(st.notes for st in stems):
+        return
+
+    import librosa
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    )
+    mono = np.ascontiguousarray(mono, dtype=np.float32)
+    n_fft = 2048
+    hop = 256
+    mag = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop, window="hann"))
+    if mag.shape[1] == 0:
+        return
+
+    hz_per_bin = float(sr) / float(n_fft)
+    n_bins = mag.shape[0]
+    n_frames = mag.shape[1]
+    frames_per_sec = float(sr) / float(hop)
+
+    def _band_bins(lo_hz: float, hi_hz: float) -> Tuple[int, int]:
+        b0 = max(1, min(n_bins - 1, int(math.floor(lo_hz / hz_per_bin))))
+        b1 = max(b0 + 1, min(n_bins, int(math.ceil(hi_hz / hz_per_bin)) + 1))
+        return b0, b1
+
+    kick_b0, kick_b1 = _band_bins(40.0, 140.0)
+    snare_b0, snare_b1 = _band_bins(180.0, 2500.0)
+    hat_b0, hat_b1 = _band_bins(4500.0, min(14000.0, 0.48 * sr))
+
+    for st in stems:
+        if not st.notes:
+            continue
+        raw_dbs = np.empty(len(st.notes), dtype=np.float32)
+        if st.is_drum:
+            for idx, n in enumerate(st.notes):
+                f0 = max(0, min(n_frames - 1, int(round(n.start * frames_per_sec))))
+                f1 = max(f0 + 1, min(n_frames, int(math.ceil((n.start + 0.045) * frames_per_sec))))
+                if n.pitch in (35, 36):
+                    b0, b1 = kick_b0, kick_b1
+                elif n.pitch in (42, 44, 46, 49, 51, 52, 53, 55, 57, 59):
+                    b0, b1 = hat_b0, hat_b1
+                else:
+                    b0, b1 = snare_b0, snare_b1
+                energy = float(np.max(mag[b0:b1, f0:f1]))
+                raw_dbs[idx] = 20.0 * math.log10(max(1e-6, energy))
+            vels = _norm_db_to_vel(raw_dbs, 52, 118, default_frac=0.68)
+        else:
+            for idx, n in enumerate(st.notes):
+                f0_frame = max(0, min(n_frames - 1, int(round(n.start * frames_per_sec))))
+                f1_frame = max(f0_frame + 1, min(n_frames, int(math.ceil((n.start + 0.080) * frames_per_sec))))
+                f0_hz = 440.0 * (2.0 ** ((n.pitch - 69) / 12.0))
+                total_e = 0.0
+                for mult, weight in ((1.0, 1.0), (2.0, 0.65), (3.0, 0.35)):
+                    hz = f0_hz * mult
+                    if hz >= 0.48 * sr:
+                        continue
+                    kb = int(round(hz / hz_per_bin))
+                    b0 = max(1, min(n_bins - 1, kb - 1))
+                    b1 = max(b0 + 1, min(n_bins, kb + 2))
+                    total_e += weight * float(np.mean(np.max(mag[b0:b1, f0_frame:f1_frame], axis=0)))
+                raw_dbs[idx] = 20.0 * math.log10(max(1e-6, total_e))
+
+            if 32 <= st.program <= 39:
+                lo_v, hi_v = 64, 108
+            elif (16 <= st.program <= 23) or (40 <= st.program <= 55) or (88 <= st.program <= 95):
+                lo_v, hi_v = 42, 86
+            else:
+                lo_v, hi_v = 48, 112
+            vels = _norm_db_to_vel(raw_dbs, lo_v, hi_v, default_frac=0.65)
+
+        for n, v in zip(st.notes, vels):
+            n.velocity = v
+
+
 def write_midi_file(
     out_path: str,
     stems: List[StemTranscription],
@@ -249,26 +400,36 @@ def write_midi_file(
     meta_trk.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta_trk)
 
+    melodic_channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    mel_idx = 0
     total_notes = 0
     for st in stems:
         if not st.notes:
             continue
         total_notes += len(st.notes)
+        if st.is_drum:
+            mid.tracks.append(
+                _build_track(st.name or "Drum Kit", 9, 0, st.notes, [], tempo_us, ticks_per_beat)
+            )
+            continue
+
+        ch = melodic_channels[mel_idx % len(melodic_channels)]
+        mel_idx += 1
         if st.is_piano and split_hands:
             rh, lh = split_piano_hands(st.notes)
             if rh:
                 mid.tracks.append(
-                    _build_track("Piano Right Hand", st.channel, st.program, rh, st.pedals, tempo_us, ticks_per_beat)
+                    _build_track("Piano Right Hand", ch, st.program, rh, st.pedals, tempo_us, ticks_per_beat)
                 )
             if lh:
                 # Avoid duplicate pedals if RH already holds them; keep CC64 on LH only if RH was empty
                 lh_pedals = [] if rh else st.pedals
                 mid.tracks.append(
-                    _build_track("Piano Left Hand", st.channel, st.program, lh, lh_pedals, tempo_us, ticks_per_beat)
+                    _build_track("Piano Left Hand", ch, st.program, lh, lh_pedals, tempo_us, ticks_per_beat)
                 )
         else:
             mid.tracks.append(
-                _build_track(st.name, st.channel, st.program, st.notes, st.pedals, tempo_us, ticks_per_beat)
+                _build_track(st.name, ch, st.program, st.notes, st.pedals, tempo_us, ticks_per_beat)
             )
 
     mid.save(out_path)

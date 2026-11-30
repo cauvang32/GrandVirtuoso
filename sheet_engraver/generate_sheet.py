@@ -31,7 +31,7 @@ from sheet_engraver.playability import (  # noqa: E402
     extract_pedals_by_tick,
     reduce_to_playable_piano,
 )
-from sheet_engraver.quantizer import quantize_staff_to_measures  # noqa: E402
+from sheet_engraver.quantizer import quantize_staff_to_measures, strip_trailing_silence  # noqa: E402
 from sheet_engraver.theory import detect_chords_by_bar, detect_key  # noqa: E402
 
 
@@ -107,7 +107,7 @@ def generate_sheet_pdf(
     beat_grid = build_beat_grid(parsed, audio_path=audio_path, use_gpu_beats=use_gpu_beats, device=device)
 
     _emit(json_progress, 0.42, "Analyzing key signature, enharmonics & harmony...")
-    key_info = detect_key(melodic_notes)
+    key_info = detect_key(melodic_notes, midi_key_sig=getattr(parsed, "key_sig", None))
 
     max_beat = max(beat_grid.sec_to_beat(n.end) for n in melodic_notes)
     num_bars = max(1, int(math.ceil(max_beat / float(beat_grid.time_sig_num))))
@@ -202,6 +202,9 @@ def generate_sheet_pdf(
         else None
     )
 
+    # Trim any all-rest trailing measures before engraving PDF
+    num_bars, chords_by_bar = strip_trailing_silence(staves, chords_by_bar)
+
     score_title = title or parsed.title
     subtitle = (
         f"{key_info.display_name}  •  {beat_grid.time_sig_num}/{beat_grid.time_sig_den}  •  "
@@ -237,6 +240,7 @@ def generate_sheet_pdf(
         "output_musicxml": xml_out,
         "bars": num_bars,
         "key": key_info.display_name,
+        "time_sig": f"{beat_grid.time_sig_num}/{beat_grid.time_sig_den}",
         "bpm": beat_grid.avg_bpm,
         "beat_source": beat_grid.source,
         "difficulty": cfg.name,

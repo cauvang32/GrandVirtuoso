@@ -148,23 +148,30 @@ def _quantize_raw_chords(
         grp = by_onset[st]
         pitches = sorted({n.pitch for n in grp})
         avg_vel = int(round(sum(n.velocity for n in grp) / len(grp)))
-        # Median/representative duration of chord
-        durs = [
-            max(1, int(round((beat_grid.sec_to_beat(n.end) - beat_grid.sec_to_beat(n.start)) * cfg.grid_div)))
-            for n in grp
-        ]
-        raw_dur = int(round(sum(durs) / len(durs)))
-        dur = _snap_readable_duration(raw_dur, cfg.grid_div)
+        # Smooth offsets directly on the 1/16 (or 1/8) grid instead of sub-1/16 fragments
+        end_beats = [beat_grid.sec_to_beat(n.end) for n in grp]
+        avg_end_beat = sum(end_beats) / len(end_beats)
+        raw_et = max(st + 1, int(round(avg_end_beat * cfg.grid_div)))
+        dur = _snap_readable_duration(raw_et - st, cfg.grid_div)
         et = st + dur
 
+        # Overhang tie-trimmer: remove single-16th overhang across a beat boundary (~ 16 tie clutter)
+        if cfg.grid_div >= 4 and (et - st) >= 3 and (et % cfg.grid_div == 1):
+            et -= 1
+
+        nxt_st = ticks[i + 1] if (i + 1 < len(ticks)) else None
+
+        # Micro-rest smoother: fill a single-16th gap right before a beat boundary instead of emitting r16
+        if cfg.grid_div >= 4 and (et % cfg.grid_div == cfg.grid_div - 1):
+            if nxt_st is None or nxt_st >= et + 1:
+                et += 1
+
         # Legato rest-eliminator: snap 1-tick gap/overlap to next chord onset cleanly
-        if i + 1 < len(ticks):
-            nxt_st = ticks[i + 1]
-            if nxt_st > st:
-                if nxt_st - et == 1:
-                    et = nxt_st
-                elif et > nxt_st and (et - nxt_st) == 1:
-                    et = nxt_st
+        if nxt_st is not None and nxt_st > st:
+            if nxt_st - et == 1:
+                et = nxt_st
+            elif et > nxt_st and (et - nxt_st) == 1:
+                et = nxt_st
 
         chords.append(QuantNote(st, max(st + 1, et), pitches, avg_vel))
 
@@ -312,3 +319,42 @@ def quantize_staff_to_measures(
             measures.append(MeasureVoices(m_idx, voice1=v1_packed, voice2=v2_packed))
 
     return measures
+
+
+def strip_trailing_silence(
+    staves,
+    chords_by_bar: Optional[List[str]] = None,
+) -> Tuple[int, Optional[List[str]]]:
+    """Scan backwards from the end and remove trailing measures containing only rests across all staves."""
+    if not staves:
+        return 0, chords_by_bar
+
+    num_bars = min(len(s.measures) for s in staves)
+    while num_bars > 1:
+        idx = num_bars - 1
+        all_silent = True
+        for st in staves:
+            m = st.measures[idx]
+            v1_rest = all(it.is_rest for it in m.voice1)
+            v2_rest = (m.voice2 is None) or all(it.is_rest for it in m.voice2)
+            if not (v1_rest and v2_rest):
+                all_silent = False
+                break
+        if all_silent:
+            num_bars -= 1
+        else:
+            break
+
+    for st in staves:
+        st.measures = st.measures[:num_bars]
+        if st.measures:
+            last_m = st.measures[-1]
+            if last_m.voice1:
+                last_m.voice1[-1].is_tied = False
+            if last_m.voice2:
+                last_m.voice2[-1].is_tied = False
+
+    if chords_by_bar is not None:
+        chords_by_bar = chords_by_bar[:num_bars]
+
+    return num_bars, chords_by_bar

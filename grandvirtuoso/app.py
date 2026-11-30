@@ -1696,7 +1696,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
             ("Full Song → Piano Only (Demucs 6-Stem + Transkun v2)", "song-piano"),
             ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
-            ("Full Song → Multi-Instrument MIDI (Demucs 6-Stem AI)", "multi"),
+            ("Full Song → All Instruments MIDI (YourMT3+ MoE RTX 4060)", "multi"),
         ]
         mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
         mode_lbl.add_css_class("gv-section-label")

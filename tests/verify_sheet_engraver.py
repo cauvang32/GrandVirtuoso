@@ -199,11 +199,12 @@ def test_rtx4060_mp3_to_sheet_pipeline(work_dir: str) -> None:
     assert "RTX 4060" in beat_src or "Beat This!" in beat_src, (
         f"Expected Beat This! RTX 4060 beat source, got {beat_src!r}\n{proc.stdout}"
     )
+    assert done_obj.get("time_sig") == "4/4", f"Expected 4/4 meter with explicit 4/4 MIDI, got {done_obj.get('time_sig')!r}"
     _assert_valid_pdf(pdf_path, min_bytes=10000)
     assert os.path.isfile(xml_path) and os.path.getsize(xml_path) > 500, "Missing MusicXML"
     print(
         f"  - RTX 4060 MP3->MIDI->Sheet PDF+MusicXML OK "
-        f"(PDF {os.path.getsize(pdf_path)//1024} KB, XML {os.path.getsize(xml_path)//1024} KB)"
+        f"(PDF {os.path.getsize(pdf_path)//1024} KB, XML {os.path.getsize(xml_path)//1024} KB, meter={done_obj.get('time_sig')})"
     )
 
 
@@ -230,6 +231,74 @@ def test_multi_instrument_layouts(work_dir: str) -> None:
         )
 
 
+def test_meter_key_silence_and_smoothing(work_dir: str) -> None:
+    print("[4/4] Testing Explicit Key Sig, 4/4 Preservation, strip_trailing_silence & 1/16 Smoothing...")
+    import mido
+    from sheet_engraver.quantizer import _quantize_raw_chords, quantize_staff_to_measures, strip_trailing_silence
+    from sheet_engraver.lilypond_gen import StaffSpec
+
+    # Build a 2-bar Eb Major 4/4 MIDI (120 BPM => 0.5s/beat, 2.0s/bar) + 8 trailing silent bars
+    ks_mid = os.path.join(work_dir, "eb_4_4_trailing_silence.mid")
+    mid = mido.MidiFile(type=1, ticks_per_beat=480)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+    meta.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    meta.append(mido.MetaMessage("key_signature", key="Eb", time=0))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta)
+
+    trk = mido.MidiTrack()
+    # Notes spanning bars 1..2 with slight 1/16 overhang & 1/16 micro-gaps
+    events = [
+        (0, 63, 240),       # Eb4 half beat
+        (240, 67, 600),     # G4 overhanging beat by 120 ticks (1/16th!)
+        (960, 70, 420),     # Bb4 ending 60 ticks (~1/8) shy of beat
+        (1920, 63, 960),    # Bar 2: Eb4
+        (2880, 75, 480),    # Eb5
+    ]
+    abs_msgs = []
+    for t0, p, dur in events:
+        abs_msgs.append((t0, mido.Message("note_on", channel=0, note=p, velocity=85, time=0)))
+        abs_msgs.append((t0 + dur, mido.Message("note_off", channel=0, note=p, velocity=0, time=0)))
+    # Add trailing CC64 off event way out at bar 10 (tick 19200) -> empty silence bars!
+    abs_msgs.append((19200, mido.Message("control_change", channel=0, control=64, value=0, time=0)))
+    abs_msgs.sort(key=lambda x: x[0])
+    prev_t = 0
+    for tk, msg in abs_msgs:
+        trk.append(msg.copy(time=tk - prev_t))
+        prev_t = tk
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    mid.save(ks_mid)
+
+    out_pdf = os.path.join(work_dir, "eb_4_4_clean.pdf")
+    res = generate_sheet_pdf(
+        input_midi=ks_mid,
+        output_pdf=out_pdf,
+        difficulty="standard",
+        layout="piano-reduction",
+        use_gpu_beats=False,
+    )
+    _assert_valid_pdf(out_pdf, min_bytes=8000)
+    assert res["key"] == "Eb Major", f"Expected explicit MIDI key 'Eb Major', got {res['key']!r}"
+    assert res["time_sig"] == "4/4", f"Expected explicit MIDI meter '4/4', got {res['time_sig']!r}"
+    assert res["bars"] == 2, f"Expected trailing silence stripped to 2 bars, got {res['bars']}"
+
+    # Verify 1/16 duration smoothing directly: overhang note trims cleanly to beat boundary (e_tick % 4 != 1)
+    pm = parse_midi(ks_mid)
+    bg = build_beat_grid(pm, use_gpu_beats=False)
+    q_notes = _quantize_raw_chords([NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in pm.notes], bg, DIFFICULTIES["standard"])
+    overhung = [q for q in q_notes if (q.e_tick - q.s_tick) >= 3 and (q.e_tick % 4 == 1)]
+    assert not overhung, f"Duration smoothing left 1/16th beat overhang: {overhung}"
+
+    # Verify strip_trailing_silence directly on 6-bar staves with last 4 bars silent
+    m_full = quantize_staff_to_measures([NoteEvent(0.0, 1.0, 60, 80)], bg, DIFFICULTIES["standard"], num_bars=6)
+    staves = [StaffSpec("Right Hand", "RH", "treble", m_full, is_right_hand=True, is_piano_part=True)]
+    new_n, new_chords = strip_trailing_silence(staves, ["c1"] * 6)
+    assert new_n == 1 and len(staves[0].measures) == 1 and len(new_chords) == 1
+    print(f"  - Key={res['key']}, Meter={res['time_sig']}, Trailing silence stripped -> {res['bars']} bars, 0 overhang ties!")
+
+
 def main() -> int:
     work_dir = tempfile.mkdtemp(prefix="gv_sheet_verify_")
     keep_preview = os.environ.get("GV_KEEP_PREVIEW_PDF", "").strip()
@@ -240,6 +309,7 @@ def main() -> int:
             print(f"  - Saved preview PDF to {keep_preview}")
         test_rtx4060_mp3_to_sheet_pipeline(work_dir)
         test_multi_instrument_layouts(work_dir)
+        test_meter_key_silence_and_smoothing(work_dir)
         print("ALL SHEET ENGRAVER VERIFICATION TESTS PASSED!")
         return 0
     finally:

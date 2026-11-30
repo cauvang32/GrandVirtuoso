@@ -97,6 +97,8 @@ class ParsedMidi:
     notes: List[MidiNote]
     bar_times: List[Tuple[float, bool]]
     tracks: List[TrackInfo]
+    has_explicit_time_sig: bool = False
+    key_sig: Optional[Tuple[int, int]] = None
 
 
 def _decode_text(raw: bytes) -> str:
@@ -151,6 +153,8 @@ def parse_midi(filepath: str) -> ParsedMidi:
     raw_events: List[Tuple[int, int, int, int, int, int]] = []
     tempo_events: List[Tuple[int, int]] = [(0, 500_000)]  # default 120 BPM
     timesig_events: List[Tuple[int, int, int]] = [(0, 4, 4)]
+    has_explicit_time_sig = False
+    keysig_events: List[Tuple[int, int, int]] = []
     track_names: Dict[int, str] = {}
     track_programs: Dict[int, int] = {}
     track_channels: Dict[int, int] = {}
@@ -210,6 +214,12 @@ def parse_midi(filepath: str) -> ParsedMidi:
                     num = max(1, mdata[0])
                     den = 1 << min(6, mdata[1])
                     timesig_events.append((tick, num, den))
+                    has_explicit_time_sig = True
+                elif meta_type == 0x59 and len(mdata) >= 2:
+                    sf_raw = mdata[0]
+                    sf = (sf_raw - 256) if sf_raw >= 128 else sf_raw
+                    if -7 <= sf <= 7:
+                        keysig_events.append((tick, sf, 1 if mdata[1] else 0))
                 elif meta_type in (0x03, 0x04) and trk_idx not in track_names:
                     txt = _decode_text(mdata)
                     if txt:
@@ -380,6 +390,10 @@ def parse_midi(filepath: str) -> ParsedMidi:
         initial_bpm = 60_000_000.0 / max(1, tempo_points[1][1])
 
     first_ts = ts_points[0][1]
+    first_ks: Optional[Tuple[int, int]] = None
+    if keysig_events:
+        keysig_events.sort(key=lambda x: x[0])
+        first_ks = (keysig_events[0][1], keysig_events[0][2])
     base_title = os.path.splitext(os.path.basename(filepath))[0].replace("_", " ")
 
     return ParsedMidi(
@@ -393,4 +407,6 @@ def parse_midi(filepath: str) -> ParsedMidi:
         notes=notes,
         bar_times=bar_times,
         tracks=tracks,
+        has_explicit_time_sig=has_explicit_time_sig,
+        key_sig=first_ks,
     )

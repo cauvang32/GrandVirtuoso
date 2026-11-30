@@ -11,16 +11,18 @@ An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively 
 - **60fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, and lossless **24-bit WAV/FLAC** or **320 kbps MP3** export.
 
 ### 2. RTX 4060 AI Audio → MIDI Transcriber (`ai_transcriber/`)
-- **GPU Transformer Inference (`cuda`)**: Combines **Transkun v2**, **ByteDance Piano Transcription**, and **HTDemucs 6-stem separation** for solo piano, song+piano accompaniment, or full multi-instrument transcription (`grandvirtuoso-ai`).
-- **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, smooths sustain pedals, and assigns tracks by instrument program.
+- **GPU Transformer Inference (`cuda`)**:
+  - **Solo / Dual-AI Piano**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** ensemble (`--mode solo`, `--mode ensemble`) plus **HTDemucs 6-stem** piano isolation (`--mode song-piano`).
+  - **Full-Song Multi-Instrument + Vocals + Drums (`--mode multi`)**: **YourMT3+ `YPTF.MoE+Multi (PS)`** (Mixture-of-Experts Perceiver-TF Transformer) with STFT **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** RTX 4060 BPM detection, and GM percussion Channel 9 separation.
+- **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, preserves drum hits, smooths sustain pedals, and assigns tracks cleanly by GM program.
 
 ### 3. Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
-- **RTX 4060 Beat & Downbeat Tracking**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer on CUDA) when source audio is provided, or exact MIDI tempo maps, to align barlines and time signatures cleanly.
+- **RTX 4060 Beat, Downbeat & Meter Fidelity**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer on CUDA) while preserving explicit MIDI `4/4` / `3/4` / `2/4` time signatures and key signature headers.
 - **Biomechanical Playability Optimizer**:
   - **Standard** (<= 14 semitone span, up to 4 notes/hand, 16th-note grid)
   - **Easy / Sight-Reading** (<= 12 semitone span, max 2 notes/hand, 8th-note grid, fingerings)
   - **Virtuoso** (full concert chords up to 5 notes/hand)
-- **Clean Readable Engraving (`LilyPond 2.24.4` + `music21`)**: Krumhansl-Schmuckler key detection & enharmonic spelling, chord symbols, dynamics, sustain pedals, clean beaming without micro-rest clutter, plus optional **MusicXML** export for MuseScore / Finale / Sibelius.
+- **Clean Readable Engraving (`LilyPond 2.24.4` + `music21`)**: Explicit MIDI key-signature priority + Krumhansl-Schmuckler fallback, **1/16 Duration Smoothing** (removes beat-overhang ties and micro-rests), **`strip_trailing_silence()`** (trims empty trailing measures), chord symbols, dynamics, sustain pedals, and **MusicXML** export.
 
 ## Usage
 
@@ -36,8 +38,9 @@ python3 grandvirtuoso.py
 
 ### Command-Line Tools
 ```bash
-# Transcribe audio (MP3/WAV/FLAC) to MIDI on RTX 4060 CUDA
+# Transcribe solo piano or full-band multi-instrument mix to MIDI on RTX 4060 CUDA
 grandvirtuoso-ai song.mp3 song.mid --mode solo
+grandvirtuoso-ai full_band_song.mp3 song_multi.mid --mode multi
 
 # Engrave playable sheet music PDF (+ editable .musicxml)
 grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml
@@ -56,6 +59,7 @@ grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standa
 
 ## Verification
 ```bash
+./ai_venv/bin/python tests/verify_ai_transcriber.py
 ./ai_venv/bin/python tests/verify_sheet_engraver.py
 ```
 

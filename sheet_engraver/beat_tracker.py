@@ -9,7 +9,7 @@ import os
 import statistics
 import tempfile
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -85,6 +85,7 @@ def track_beats_cuda(
     audio_path: str,
     device: str = "cuda",
     first_note_sec: float = 0.0,
+    preferred_time_sig: Optional[Tuple[int, int]] = None,
 ) -> BeatGrid:
     """Run CPJKU Beat This! ISMIR 2024 Transformer on RTX 4060 CUDA."""
     import torch
@@ -107,34 +108,38 @@ def track_beats_cuda(
         torch.cuda.empty_cache()
 
     if len(beats) < 2:
+        pref_num = preferred_time_sig[0] if (preferred_time_sig and preferred_time_sig[0] in (2, 3, 4)) else 4
         # Fallback uniform grid at 120 BPM
         dur = max(4.0, float(len(mono)) / float(sr))
         n_b = int(math.ceil(dur * 2.0)) + 4
         return BeatGrid(
             beat_times=[i * 0.5 for i in range(n_b)],
-            downbeat_times=[i * 2.0 for i in range((n_b // 4) + 1)],
-            time_sig_num=4,
+            downbeat_times=[i * 0.5 * pref_num for i in range((n_b // pref_num) + 1)],
+            time_sig_num=pref_num,
             time_sig_den=4,
             avg_bpm=120.0,
             source="Fallback Grid",
         )
 
-    # Infer meter (3/4 vs 4/4) from median beats per downbeat interval
-    ts_num = 4
+    # Infer meter cleanly: never flip 4/4 into 2/4 just because Beat This! marks half-bar downbeats
+    counts: List[int] = []
     if len(downbeats) >= 3:
-        counts: List[int] = []
         for k in range(len(downbeats) - 1):
             c = sum(1 for b in beats if downbeats[k] - 0.08 <= b < downbeats[k + 1] - 0.08)
             if 2 <= c <= 6:
                 counts.append(c)
-        if counts:
-            med_c = int(round(statistics.median(counts)))
-            if med_c == 3:
-                ts_num = 3
-            elif med_c == 2:
-                ts_num = 2
-            else:
-                ts_num = 4
+
+    med_c = int(round(statistics.median(counts))) if counts else 4
+    if preferred_time_sig and preferred_time_sig[0] in (2, 3, 4):
+        ts_num = int(preferred_time_sig[0])
+    else:
+        ts_num = 4
+        if len(counts) >= 3 and (sum(1 for c in counts if c == 3) / float(len(counts))) >= 0.70:
+            ts_num = 3
+
+    if ts_num == 4 and med_c == 2 and len(downbeats) >= 4:
+        # Downsample half-bar downbeats so barlines align to true 4-beat measures
+        downbeats = downbeats[::2]
 
     intervals = [beats[i + 1] - beats[i] for i in range(len(beats) - 1) if 0.2 <= (beats[i + 1] - beats[i]) <= 1.5]
     avg_dt = statistics.median(intervals) if intervals else 0.5
@@ -183,9 +188,10 @@ def build_beat_grid(
 ) -> BeatGrid:
     """Select best BeatGrid: Beat This! CUDA on audio (or rendered MIDI if unaligned), else MIDI tempo grid."""
     first_note_sec = min((n.start for n in parsed_midi.notes), default=0.0)
+    pref_ts = parsed_midi.time_sig if getattr(parsed_midi, "has_explicit_time_sig", False) else None
 
     if audio_path and os.path.isfile(audio_path) and use_gpu_beats:
-        return track_beats_cuda(audio_path, device=device, first_note_sec=first_note_sec)
+        return track_beats_cuda(audio_path, device=device, first_note_sec=first_note_sec, preferred_time_sig=pref_ts)
 
     # Check if MIDI itself is rubato/unaligned (e.g. from AI transcription without --audio)
     if use_gpu_beats and not _is_midi_click_aligned(parsed_midi):
@@ -204,7 +210,7 @@ def build_beat_grid(
                 finally:
                     eng.destroy()
                 try:
-                    return track_beats_cuda(tmp_wav, device=device, first_note_sec=first_note_sec)
+                    return track_beats_cuda(tmp_wav, device=device, first_note_sec=first_note_sec, preferred_time_sig=pref_ts)
                 finally:
                     if os.path.exists(tmp_wav):
                         os.remove(tmp_wav)

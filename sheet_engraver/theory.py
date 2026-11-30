@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ai_transcriber.postprocess import NoteEvent
 
@@ -42,9 +42,20 @@ def _pearson_corr(xs: List[float], ys: List[float]) -> float:
     return (num / (dx * dy)) if (dx > 1e-9 and dy > 1e-9) else 0.0
 
 
-def detect_key(notes: List[NoteEvent]) -> KeyInfo:
-    """Detect musical key (Major/Minor) via duration- & bass-weighted Krumhansl-Schmuckler."""
+def detect_key(
+    notes: List[NoteEvent],
+    midi_key_sig: Optional[Tuple[int, int]] = None,
+) -> KeyInfo:
+    """Detect musical key (Major/Minor) via Krumhansl-Schmuckler, honoring explicit MIDI key headers."""
     if not notes:
+        if midi_key_sig is not None:
+            sf, min_flag = midi_key_sig
+            pc = ((sf * 7) + (9 if min_flag else 0)) % 12
+            mode = "minor" if min_flag else "major"
+            use_flats = sf < 0
+            lily_tonic = (_FLAT_NAMES if use_flats else _SHARP_NAMES)[pc]
+            disp_tonic = (_KEY_DISPLAY_FLAT if use_flats else _KEY_DISPLAY_SHARP)[pc]
+            return KeyInfo(pc, mode, lily_tonic, mode, f"{disp_tonic} {'Minor' if min_flag else 'Major'}", use_flats)
         return KeyInfo(0, "major", "c", "major", "C Major", False)
 
     hist = [0.0] * 12
@@ -57,11 +68,14 @@ def detect_key(notes: List[NoteEvent]) -> KeyInfo:
     best_score = -1e9
     best_pc = 0
     best_mode = "major"
+    scores: Dict[Tuple[int, str], float] = {}
 
     for pc in range(12):
         rotated = [hist[(pc + i) % 12] for i in range(12)]
         maj_r = _pearson_corr(rotated, _KS_MAJOR)
         min_r = _pearson_corr(rotated, _KS_MINOR)
+        scores[(pc, "major")] = maj_r
+        scores[(pc, "minor")] = min_r
         if maj_r > best_score:
             best_score = maj_r
             best_pc = pc
@@ -71,7 +85,20 @@ def detect_key(notes: List[NoteEvent]) -> KeyInfo:
             best_pc = pc
             best_mode = "minor"
 
-    if best_mode == "major":
+    use_flats_override: Optional[bool] = None
+    if midi_key_sig is not None:
+        sf, min_flag = midi_key_sig
+        hdr_mode = "minor" if min_flag else "major"
+        hdr_pc = ((sf * 7) + (9 if min_flag else 0)) % 12
+        hdr_score = scores.get((hdr_pc, hdr_mode), -1.0)
+        if (sf != 0 or min_flag != 0) or (hdr_score >= best_score - 0.10):
+            best_pc = hdr_pc
+            best_mode = hdr_mode
+            use_flats_override = sf < 0
+
+    if use_flats_override is not None:
+        use_flats = use_flats_override
+    elif best_mode == "major":
         use_flats = best_pc in _FLAT_MAJOR_PCS
     else:
         use_flats = best_pc in _FLAT_MINOR_PCS

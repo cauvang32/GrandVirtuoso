@@ -59,9 +59,20 @@ def run_transcription(
     audio_stereo, sr = decode_audio_ffmpeg(input_audio, target_sr=44100)
     dur_sec = float(audio_stereo.shape[0]) / float(sr)
 
-    _emit(json_progress, 0.12, f"Analyzing tempo on {gpu['device_name']}...")
-    mono = 0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
-    bpm = estimate_bpm(mono, sr)
+    _emit(json_progress, 0.12, f"Analyzing beat & tempo on {gpu['device_name']}...")
+    bpm = 0.0
+    if use_dev == "cuda":
+        try:
+            from sheet_engraver.beat_tracker import track_beats_cuda
+
+            grid = track_beats_cuda(input_audio, device=use_dev)
+            if grid.avg_bpm > 20.0:
+                bpm = float(grid.avg_bpm)
+        except Exception:
+            bpm = 0.0
+    if bpm <= 20.0:
+        mono = 0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        bpm = estimate_bpm(mono, sr)
 
     stems: List[StemTranscription] = []
     if mode == "solo":
@@ -95,7 +106,7 @@ def run_transcription(
 
     _emit(json_progress, 0.92, "Cleaning overtones, splitting hands & writing MIDI...")
     for st in stems:
-        st.notes = clean_notes(st.notes, clean_level=clean_level)
+        st.notes = clean_notes(st.notes, clean_level=clean_level, is_drum=st.is_drum)
 
     total_notes = write_midi_file(output_midi, stems, bpm=bpm, split_hands=split_hands)
     elapsed = time.perf_counter() - t0
