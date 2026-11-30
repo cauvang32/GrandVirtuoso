@@ -35,6 +35,7 @@ STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.c
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
 AI_PYTHON = os.path.join(PROJECT_ROOT, "ai_venv", "bin", "python")
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
+SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
 
 
 def fmt_time(sec: float) -> str:
@@ -218,6 +219,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         export_btn.set_tooltip_text("Render 24-bit WAV, FLAC, or 320k MP3 offline")
         export_btn.connect("clicked", self._on_export_clicked)
         header.pack_end(export_btn)
+
+        sheet_btn = Gtk.Button(label="Sheet PDF")
+        sheet_btn.set_tooltip_text("Engrave human-playable Sheet Music PDF (+ MusicXML)")
+        sheet_btn.connect("clicked", lambda _b: self._open_sheet_pdf_dialog())
+        header.pack_end(sheet_btn)
 
         ai_btn = Gtk.Button(label="AI MP3 → MIDI")
         ai_btn.add_css_class("suggested-action")
@@ -1714,6 +1720,16 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         opts_row.append(split_box)
         box.append(opts_row)
 
+        also_sheet_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        also_sheet_lbl = Gtk.Label(label="Also generate Playable Sheet Music PDF")
+        also_sheet_lbl.add_css_class("gv-slider-label")
+        also_sheet_lbl.set_hexpand(True)
+        also_sheet_lbl.set_halign(Gtk.Align.START)
+        also_sheet_sw = Gtk.Switch(active=False)
+        also_sheet_row.append(also_sheet_lbl)
+        also_sheet_row.append(also_sheet_sw)
+        box.append(also_sheet_row)
+
         stage_lbl = Gtk.Label(label="Ready on RTX 4060")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
@@ -1826,6 +1842,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 dev = summary.get("device", "GPU")
                 self.open_external_files([mid_path])
                 self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev})", timeout=5)
+                if also_sheet_sw.get_active():
+                    self._open_sheet_pdf_dialog(
+                        midi_path=mid_path,
+                        audio_path=audio_p,
+                        auto_start=True,
+                    )
 
             def on_fail(err: str) -> None:
                 run_btn.set_sensitive(True)
@@ -1841,6 +1863,273 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         run_btn.connect("clicked", on_run)
         dlg.set_child(box)
         dlg.present(self)
+
+    # ------------------------------------------------------------------ Human-Playable Sheet PDF
+    def _open_sheet_pdf_dialog(
+        self,
+        midi_path: Optional[str] = None,
+        audio_path: Optional[str] = None,
+        auto_start: bool = False,
+    ) -> None:
+        if not (os.path.isfile(AI_PYTHON) and os.path.isfile(SHEET_WORKER)):
+            self._toast("Sheet Engraver worker not found")
+            return
+
+        init_mid = midi_path or (self._current_midi.filepath if self._current_midi else None)
+        dlg = Adw.Dialog(title="Engrave Human-Playable Sheet Music PDF")
+        dlg.set_content_width(500)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        hdr = Gtk.Label(label="LilyPond 2.24.4 + RTX 4060 Beat This! Engraving")
+        hdr.add_css_class("gv-song-title")
+        hdr.set_halign(Gtk.Align.START)
+        box.append(hdr)
+
+        state: Dict[str, Optional[str]] = {
+            "midi": init_mid,
+            "audio": audio_path,
+            "output": (os.path.splitext(init_mid)[0] + "_Sheet.pdf") if init_mid else None,
+        }
+        proc_holder: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
+
+        in_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        in_lbl = Gtk.Label(label=os.path.basename(init_mid) if init_mid else "No MIDI file selected")
+        in_lbl.add_css_class("gv-stat-pill")
+        in_lbl.set_hexpand(True)
+        in_lbl.set_halign(Gtk.Align.FILL)
+        in_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        pick_mid_btn = Gtk.Button(label="Choose MIDI...")
+        in_row.append(in_lbl)
+        in_row.append(pick_mid_btn)
+        box.append(in_row)
+
+        out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        out_lbl = Gtk.Label(
+            label=os.path.basename(state["output"]) if state["output"] else "Output PDF: Auto (_Sheet.pdf)"
+        )
+        out_lbl.add_css_class("gv-song-meta")
+        out_lbl.set_hexpand(True)
+        out_lbl.set_halign(Gtk.Align.START)
+        out_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        pick_out_btn = Gtk.Button(label="Save As...")
+        out_row.append(out_lbl)
+        out_row.append(pick_out_btn)
+        box.append(out_row)
+
+        def on_pick_mid(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Select MIDI File")
+            flt = Gtk.FileFilter()
+            flt.set_name("MIDI Files (*.mid, *.midi)")
+            flt.add_pattern("*.mid")
+            flt.add_pattern("*.midi")
+            st_list = Gio.ListStore.new(Gtk.FileFilter)
+            st_list.append(flt)
+            fd.set_filters(st_list)
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.open_finish(res)
+                    if gf and gf.get_path():
+                        p = os.path.realpath(gf.get_path())
+                        state["midi"] = p
+                        state["output"] = os.path.splitext(p)[0] + "_Sheet.pdf"
+                        in_lbl.set_text(os.path.basename(p))
+                        out_lbl.set_text(os.path.basename(state["output"]))
+                except GLib.Error:
+                    pass
+
+            fd.open(self, None, done)
+
+        def on_pick_out(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Save Sheet Music PDF")
+            if state["output"]:
+                fd.set_initial_name(os.path.basename(state["output"]))
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.save_finish(res)
+                    if gf and gf.get_path():
+                        p = gf.get_path()
+                        if not p.lower().endswith(".pdf"):
+                            p += ".pdf"
+                        state["output"] = p
+                        out_lbl.set_text(os.path.basename(p))
+                except GLib.Error:
+                    pass
+
+            fd.save(self, None, done)
+
+        pick_mid_btn.connect("clicked", on_pick_mid)
+        pick_out_btn.connect("clicked", on_pick_out)
+
+        diffs = [
+            ("Playable Human Standard (Max 9th Span, 1/16)", "standard"),
+            ("Easy / Sight-Reading (Max Octave, 1/8)", "easy"),
+            ("Concert / Virtuoso Full Score", "virtuoso"),
+        ]
+        diff_dd = Gtk.DropDown.new_from_strings([d[0] for d in diffs])
+        box.append(diff_dd)
+
+        layouts = [
+            ("Auto (Piano Grand Staff or Full Multi-Instrument)", "auto"),
+            ("2-Hand Playable Piano Arrangement", "piano-reduction"),
+            ("Full Multi-Instrument Score", "full-score"),
+        ]
+        layout_dd = Gtk.DropDown.new_from_strings([l[0] for l in layouts])
+        box.append(layout_dd)
+
+        def make_toggle(label_txt: str, default_val: bool) -> Gtk.Switch:
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=label_txt)
+            lbl.add_css_class("gv-slider-label")
+            lbl.set_hexpand(True)
+            lbl.set_halign(Gtk.Align.START)
+            sw = Gtk.Switch(active=default_val)
+            r.append(lbl)
+            r.append(sw)
+            box.append(r)
+            return sw
+
+        gpu_beats_sw = make_toggle("RTX 4060 Beat This! Neural Barline Alignment", True)
+        chords_sw = make_toggle("Chord Symbols Above Staff (Cmaj7, Am...)", True)
+        pedals_sw = make_toggle("Sustain Pedal Markings (Ped. / *)", True)
+        fing_sw = make_toggle("Piano Fingering Numbers (1–5)", False)
+        xml_sw = make_toggle("Also Save Editable MusicXML (.musicxml)", False)
+
+        stage_lbl = Gtk.Label(label="Ready")
+        stage_lbl.add_css_class("gv-song-meta")
+        stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_visible(False)
+        box.append(stage_lbl)
+
+        prog_bar = Gtk.ProgressBar()
+        prog_bar.set_show_text(True)
+        prog_bar.set_visible(False)
+        box.append(prog_bar)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Cancel")
+        run_btn = Gtk.Button(label="Generate Sheet PDF")
+        run_btn.add_css_class("suggested-action")
+        btn_row.append(cancel_btn)
+        btn_row.append(run_btn)
+        box.append(btn_row)
+
+        def on_cancel(_b: Gtk.Button) -> None:
+            p = proc_holder["proc"]
+            if p is not None and p.poll() is None:
+                p.terminate()
+            dlg.close()
+
+        def on_run(_b: Optional[Gtk.Button] = None) -> None:
+            mid_p = state["midi"]
+            if not mid_p or not os.path.isfile(mid_p):
+                self._toast("Please select or load a MIDI file first")
+                return
+            out_p = state["output"] or (os.path.splitext(mid_p)[0] + "_Sheet.pdf")
+            cmd = [
+                AI_PYTHON,
+                SHEET_WORKER,
+                mid_p,
+                out_p,
+                "--difficulty",
+                diffs[int(diff_dd.get_selected())][1],
+                "--layout",
+                layouts[int(layout_dd.get_selected())][1],
+                "--gpu-beats" if gpu_beats_sw.get_active() else "--no-gpu-beats",
+                "--chords" if chords_sw.get_active() else "--no-chords",
+                "--pedals" if pedals_sw.get_active() else "--no-pedals",
+                "--fingerings" if fing_sw.get_active() else "--no-fingerings",
+                "--json-progress",
+            ]
+            if state["audio"] and os.path.isfile(state["audio"]):
+                cmd.extend(["--audio", state["audio"]])
+            if xml_sw.get_active():
+                cmd.append("--musicxml")
+
+            run_btn.set_sensitive(False)
+            pick_mid_btn.set_sensitive(False)
+            pick_out_btn.set_sensitive(False)
+            stage_lbl.set_visible(True)
+            prog_bar.set_visible(True)
+            prog_bar.set_fraction(0.05)
+            stage_lbl.set_text("Preparing sheet engraving...")
+
+            def worker() -> None:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                    proc_holder["proc"] = proc
+                    final_summary = None
+                    err_msg = None
+
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                msg = json.loads(line)
+                            except Exception:
+                                continue
+                            mtype = msg.get("type")
+                            if mtype == "progress":
+                                GLib.idle_add(prog_bar.set_fraction, float(msg.get("progress", 0.0)))
+                                GLib.idle_add(stage_lbl.set_text, str(msg.get("stage", "")))
+                            elif mtype == "done":
+                                final_summary = msg
+                            elif mtype == "error":
+                                err_msg = msg.get("error", "Unknown engraving error")
+
+                    rc = proc.wait()
+                    if err_msg:
+                        GLib.idle_add(on_fail, err_msg)
+                    elif rc != 0:
+                        st_err = proc.stderr.read() if proc.stderr else ""
+                        GLib.idle_add(on_fail, st_err[-300:] or f"Engraver exited with code {rc}")
+                    elif final_summary:
+                        GLib.idle_add(on_done, final_summary)
+                except Exception as exc:
+                    GLib.idle_add(on_fail, str(exc))
+
+            def on_done(summary: dict) -> None:
+                dlg.close()
+                pdf_p = summary["output_pdf"]
+                bars = summary.get("bars", 0)
+                key_s = summary.get("key", "")
+                sec = summary.get("elapsed_sec", 0.0)
+                toast = Adw.Toast.new(f"Sheet PDF ready ({bars} bars, {key_s}) in {sec}s")
+                toast.set_timeout(8)
+                toast.set_button_label("Open PDF")
+                toast.connect("button-clicked", lambda _t: subprocess.Popen(["xdg-open", pdf_p]))
+                self._toast_overlay.add_toast(toast)
+
+            def on_fail(err: str) -> None:
+                run_btn.set_sensitive(True)
+                pick_mid_btn.set_sensitive(True)
+                pick_out_btn.set_sensitive(True)
+                stage_lbl.set_text(f"Error: {err}")
+                self._toast(f"Sheet PDF failed: {err}", timeout=6)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        cancel_btn.connect("clicked", on_cancel)
+        run_btn.connect("clicked", on_run)
+        dlg.set_child(box)
+        dlg.present(self)
+        if auto_start and init_mid:
+            GLib.idle_add(on_run)
 
     # ------------------------------------------------------------------ Shortcuts & Tick
     def _setup_shortcuts(self) -> None:

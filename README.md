@@ -1,33 +1,67 @@
 # GrandVirtuoso Studio
 
-A studio-grade, 100% offline **Concert Piano & MIDI Player** built natively for Linux with a custom C++ audio/DSP mastering engine, multi-velocity SoundFont synthesis, and a 60fps GTK4 + Libadwaita + Cairo piano roll visualizer.
+An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively for Linux with a C++ DSP mastering engine, **VST3 / CLAP** plugin hosting, **RTX 4060 CUDA AI Audio-to-MIDI** transcription, and a **Human-Playable Sheet Music PDF Studio** engraved with LilyPond 2.24.4.
 
-## Features
-- **Native 48 kHz C++ Synthesis Engine**: Uses `libfluidsynth.so.3` with 512-voice polyphony, 7th-order sinc interpolation, and a custom 32-bit float studio mastering chain:
-  - **Sympathetic String & Damper Pedal Resonance**
-  - **3-Band Musical Studio EQ** (Warmth 160 Hz, Brilliance 2.8 kHz, Air 9.5 kHz)
-  - **Bass-Anchored Stereo Imaging**
-  - **8-Channel Walsh-Hadamard FDN Concert Hall Reverb** with Pre-Delay, Early Reflections, and High-Frequency Damping
-  - **5 ms Look-Ahead True-Peak Soft Limiter** (-0.5 dBFS ceiling, zero clipping)
-- **Offline Studio SoundFonts**:
-  - **Salamander Grand Piano V3** (Yamaha C5 Concert Grand, 16 velocity layers)
-  - **YDP Concert Grand** (Warm intimate piano)
-  - **MuseScore General** (Full General MIDI orchestral & drum fallback for multi-track arrangements)
-  - Hot-swap custom `.sf2` / `.sf3` files via Drag & Drop or the Studio Acoustics panel.
-- **60fps Interactive Piano Visualizer**: Falling-notes waterfall with measure grid, sustain pedal glow, track color coding, and clickable/draggable 88-key grand piano keyboard.
-- **Offline Studio Audio Export**: Render directly to **24-bit / 48 kHz FLAC**, **24-bit WAV**, or **320 kbps MP3** using the exact SoundFont and acoustic chain.
+## Key Capabilities
 
-## Launch
+### 1. Studio Synthesis, VST3 / CLAP & 32-bit DSP Engine (`engine/`)
+- **Native 48 kHz C++ Engine**: `libfluidsynth.so.3` (512 voices, 7th-order sinc interpolation) paired with an in-process **CLAP 1.2.10** & **VST3** instrument plugin host for multi-instrument arrangements.
+- **32-bit Float Studio Mastering Chain**: Sympathetic damper-pedal resonance, 3-band musical EQ, bass-anchored stereo imaging, 8-channel Walsh-Hadamard FDN Concert Hall Reverb, and a 5 ms look-ahead true-peak soft limiter.
+- **Offline Studio SoundFonts & Plugins**: Pre-configured for **Salamander Grand Piano V3**, **YDP Concert Grand**, **MuseScore General**, **Surge XT**, **Odin2**, **Sforzando / Dexed**, and orchestral VST3/CLAP instruments.
+- **60fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, and lossless **24-bit WAV/FLAC** or **320 kbps MP3** export.
+
+### 2. RTX 4060 AI Audio → MIDI Transcriber (`ai_transcriber/`)
+- **GPU Transformer Inference (`cuda`)**: Combines **Transkun v2**, **ByteDance Piano Transcription**, and **HTDemucs 6-stem separation** for solo piano, song+piano accompaniment, or full multi-instrument transcription (`grandvirtuoso-ai`).
+- **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, smooths sustain pedals, and assigns tracks by instrument program.
+
+### 3. Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
+- **RTX 4060 Beat & Downbeat Tracking**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer on CUDA) when source audio is provided, or exact MIDI tempo maps, to align barlines and time signatures cleanly.
+- **Biomechanical Playability Optimizer**:
+  - **Standard** (<= 14 semitone span, up to 4 notes/hand, 16th-note grid)
+  - **Easy / Sight-Reading** (<= 12 semitone span, max 2 notes/hand, 8th-note grid, fingerings)
+  - **Virtuoso** (full concert chords up to 5 notes/hand)
+- **Clean Readable Engraving (`LilyPond 2.24.4` + `music21`)**: Krumhansl-Schmuckler key detection & enharmonic spelling, chord symbols, dynamics, sustain pedals, clean beaming without micro-rest clutter, plus optional **MusicXML** export for MuseScore / Finale / Sibelius.
+
+## Usage
+
+### Graphical Studio (`GTK4`)
 ```bash
 grandvirtuoso
 # or
-python3 /home/quocanh/GrandVirtuoso/grandvirtuoso.py
+python3 grandvirtuoso.py
+```
+- **Open MIDI**: Drag & drop `.mid`/`.midi` files, click **Open**, or **Add Folder** (starts blank by default).
+- **AI Audio → MIDI**: Click **AI Transcribe** in the header bar (optionally toggle **Also generate Playable Sheet Music PDF**).
+- **Sheet Music PDF**: Click **Sheet PDF** in the header bar to engrave any loaded or selected MIDI into a human-playable PDF (+ optional MusicXML).
+
+### Command-Line Tools
+```bash
+# Transcribe audio (MP3/WAV/FLAC) to MIDI on RTX 4060 CUDA
+grandvirtuoso-ai song.mp3 song.mid --mode solo
+
+# Engrave playable sheet music PDF (+ editable .musicxml)
+grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml
+
+# Engrave AI MIDI using Beat This! RTX 4060 beat alignment from the original audio
+grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standard --musicxml
 ```
 
-## Keyboard Shortcuts
+### Keyboard Shortcuts (Player)
 - `Space`: Play / Pause
 - `Left` / `Right`: Seek ±5s
 - `Up` / `Down`: Volume ±5%
 - `N` / `P`: Next / Previous piece
 - `L`: Toggle Loop
 - `Escape`: Stop / All Notes Off
+
+## Verification
+```bash
+./ai_venv/bin/python tests/verify_sheet_engraver.py
+```
+
+## Pushing to GitHub
+Large binary assets (`soundfonts/`, `plugins/`, `vendor/`, `ai_venv/`, `ai_models/`, compiled `.so`, and media/PDFs) are excluded automatically via `.gitignore`.
+```bash
+git remote add origin https://github.com/<your-username>/GrandVirtuoso.git
+git push -u origin main
+```
