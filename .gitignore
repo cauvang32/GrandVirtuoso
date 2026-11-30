@@ -1,0 +1,28 @@
+# Python environments & caches
+ai_venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Heavy binary SoundFonts, AI checkpoints, & native plugins (downloaded locally)
+ai_models/
+soundfonts/
+plugins/
+vendor/
+
+# Compiled native shared libraries
+engine/*.so
+engine/*.o
+
+# Rendered audio, temporary MIDI, & generated sheet music
+*.wav
+*.flac
+*.mp3
+*.mid
+*.midi
+*.pdf
+*.ly
+*.musicxml
+*.mxl
+.DS_Store

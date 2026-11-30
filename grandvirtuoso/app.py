@@ -1,0 +1,1964 @@
+"""GrandVirtuoso Studio v2 — GTK4 + Libadwaita Desktop App (VST3/CLAP + Lossless SoundFonts + Humanizer)."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import subprocess
+import threading
+from typing import Callable, Dict, List, Optional, Tuple
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from .engine_bridge import (  # noqa: E402
+    ACOUSTIC_PRESETS,
+    PROJECT_ROOT,
+    VELOCITY_CURVES,
+    DspConfig,
+    EngineBridge,
+    PluginEntry,
+    discover_plugins,
+    discover_soundfonts,
+    load_user_settings,
+    save_user_settings,
+)
+from .humanizer import HumanizeConfig, humanize_midi_events  # noqa: E402
+from .midi_parser import ParsedMidi, parse_midi  # noqa: E402
+from .piano_visualizer import PianoVisualizer, StereoVuMeter  # noqa: E402
+
+STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.css")
+AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
+AI_PYTHON = os.path.join(PROJECT_ROOT, "ai_venv", "bin", "python")
+AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
+
+
+def fmt_time(sec: float) -> str:
+    sec = max(0, int(round(sec)))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class LibraryEntry:
+    def __init__(self, filepath: str) -> None:
+        self.filepath = filepath
+        self.filename = os.path.basename(filepath)
+        self.title = os.path.splitext(self.filename)[0].replace("_", " ")
+        self.duration_str = ""
+
+
+class GrandVirtuosoWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, initial_files: Optional[List[str]] = None) -> None:
+        super().__init__(application=app, title="GrandVirtuoso Studio")
+        self.add_css_class("grandvirtuoso-window")
+        self.set_default_size(1420, 880)
+        self.set_size_request(980, 640)
+
+        self._settings = load_user_settings()
+        self._engine = EngineBridge()
+
+        self._piano_sfs, self._gm_sfs = discover_soundfonts()
+        self._active_piano_sf = self._choose_initial_sf(self._piano_sfs, "piano_soundfont")
+        self._active_gm_sf = self._choose_initial_sf(self._gm_sfs, "gm_soundfont")
+        self._engine.load_soundfonts(self._active_gm_sf, self._active_piano_sf)
+
+        self._force_piano = bool(self._settings.get("force_piano", False))
+        self._engine.set_force_piano(self._force_piano)
+
+        self._inst_plugins, self._fx_plugins = discover_plugins(self._engine)
+        self._active_master_fx: Optional[Tuple[str, int]] = None
+        self._active_global_inst: Optional[Tuple[str, int]] = None
+        self._track_plugins: Dict[int, Tuple[str, int]] = {}
+
+        preset_name = self._settings.get("preset", "Concert Hall (Carnegie)")
+        if preset_name not in ACOUSTIC_PRESETS:
+            preset_name = "Concert Hall (Carnegie)"
+        self._current_preset = preset_name
+        self._dsp_cfg = DspConfig(**vars(ACOUSTIC_PRESETS[preset_name]))
+        self._load_saved_dsp_overrides()
+        self._engine.set_dsp_config(self._dsp_cfg)
+
+        self._humanize_cfg = HumanizeConfig()
+        self._load_saved_humanizer()
+
+        self._library: List[LibraryEntry] = []
+        self._midi_folders: List[str] = []
+        self._filtered_indices: List[int] = []
+        self._current_song_idx: int = -1
+        self._current_midi: Optional[ParsedMidi] = None
+        self._loop_enabled = False
+        self._shuffle_enabled = False
+        self._ab_a: Optional[float] = None
+        self._ab_b: Optional[float] = None
+        self._tempo_scale = 1.0
+        self._transpose = 0
+        self._muted_tracks: set[int] = set()
+        self._solo_tracks: set[int] = set()
+
+        self._updating_ui = False
+        self._slider_updaters: Dict[str, Tuple[Gtk.Scale, Gtk.Label, Callable[[float], str]]] = {}
+
+        self._build_ui()
+        self._apply_dsp_to_sliders()
+        self._init_default_master_fx()
+        self._setup_dnd()
+        self._setup_shortcuts()
+
+        # Start blank by default unless user previously added folders or passed CLI files
+        folders = self._settings.get("folders", [])
+        if not isinstance(folders, list):
+            folders = []
+        self._midi_folders: List[str] = [f for f in folders if isinstance(f, str) and os.path.isdir(f)]
+        self._rescan_library()
+
+        if initial_files:
+            self.open_external_files(initial_files)
+
+        self._timer_id = GLib.timeout_add(16, self._on_ui_tick)
+        self.connect("close-request", self._on_close_request)
+
+    @staticmethod
+    def _choose_initial_sf(choices: List[Tuple[str, str]], key: str) -> str:
+        # Respect saved preference if valid
+        saved = load_user_settings().get(key, "")
+        if saved and os.path.isfile(saved):
+            return saved
+        return choices[0][1] if choices else ""
+
+    def _load_saved_dsp_overrides(self) -> None:
+        saved = self._settings.get("dsp")
+        if isinstance(saved, dict):
+            for k, v in saved.items():
+                if hasattr(self._dsp_cfg, k):
+                    setattr(self._dsp_cfg, k, v)
+
+    def _load_saved_humanizer(self) -> None:
+        saved = self._settings.get("humanizer")
+        if isinstance(saved, dict):
+            for k, v in saved.items():
+                if hasattr(self._humanize_cfg, k):
+                    setattr(self._humanize_cfg, k, v)
+
+    def _save_settings(self) -> None:
+        self._settings["piano_soundfont"] = self._active_piano_sf
+        self._settings["gm_soundfont"] = self._active_gm_sf
+        self._settings["force_piano"] = self._force_piano
+        self._settings["preset"] = self._current_preset
+        self._settings["folders"] = self._midi_folders
+        self._settings["dsp"] = vars(self._dsp_cfg)
+        self._settings["humanizer"] = vars(self._humanize_cfg)
+        if self._active_master_fx:
+            self._settings["master_fx"] = {
+                "path": self._active_master_fx[0],
+                "index": self._active_master_fx[1],
+            }
+        else:
+            self._settings["master_fx"] = None
+        try:
+            save_user_settings(self._settings)
+        except Exception:
+            pass
+
+    def _toast(self, msg: str, timeout: int = 3) -> None:
+        toast = Adw.Toast.new(msg)
+        toast.set_timeout(timeout)
+        self._toast_overlay.add_toast(toast)
+
+    # ------------------------------------------------------------------ UI Construction
+    def _build_ui(self) -> None:
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        toolbar_view = Adw.ToolbarView()
+        self._toast_overlay.set_child(toolbar_view)
+
+        header = Adw.HeaderBar()
+        header.add_css_class("gv-header")
+        toolbar_view.add_top_bar(header)
+
+        self._lib_toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", active=True)
+        self._lib_toggle.set_tooltip_text("Toggle MIDI Library")
+        self._lib_toggle.connect("toggled", lambda b: self._lib_box.set_visible(b.get_active()))
+        header.pack_start(self._lib_toggle)
+
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        brand_icon = Gtk.Image.new_from_icon_name("audio-x-generic-symbolic")
+        brand_icon.set_pixel_size(18)
+        brand_lbl = Gtk.Label(label="GrandVirtuoso")
+        brand_lbl.add_css_class("gv-brand-title")
+        brand_box.append(brand_icon)
+        brand_box.append(brand_lbl)
+        header.pack_start(brand_box)
+
+        now_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        now_pill.add_css_class("gv-now-pill")
+        self._now_title_lbl = Gtk.Label(label="No MIDI loaded — Open or drop a .mid file")
+        self._now_title_lbl.add_css_class("gv-now-title")
+        self._now_title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._now_title_lbl.set_max_width_chars(42)
+        self._now_badge_lbl = Gtk.Label(label=self._short_sf_name(self._active_piano_sf))
+        self._now_badge_lbl.add_css_class("gv-now-badge")
+        now_pill.append(self._now_title_lbl)
+        now_pill.append(self._now_badge_lbl)
+        header.set_title_widget(now_pill)
+
+        self._insp_toggle = Gtk.ToggleButton(icon_name="preferences-other-symbolic", active=True)
+        self._insp_toggle.set_tooltip_text("Toggle VST Plugins, Acoustics & Track Mixer")
+        self._insp_toggle.connect("toggled", lambda b: self._inspector_box.set_visible(b.get_active()))
+        header.pack_end(self._insp_toggle)
+
+        export_btn = Gtk.Button(label="Export Audio")
+        export_btn.set_tooltip_text("Render 24-bit WAV, FLAC, or 320k MP3 offline")
+        export_btn.connect("clicked", self._on_export_clicked)
+        header.pack_end(export_btn)
+
+        ai_btn = Gtk.Button(label="AI MP3 → MIDI")
+        ai_btn.add_css_class("suggested-action")
+        ai_btn.set_tooltip_text("Transcribe MP3 / audio to MIDI on RTX 4060 GPU")
+        ai_btn.connect("clicked", lambda _b: self._open_ai_transcriber_dialog())
+        header.pack_end(ai_btn)
+
+        open_btn = Gtk.Button(label="Open MIDI")
+        open_btn.connect("clicked", self._on_open_midi_clicked)
+        header.pack_end(open_btn)
+
+        outer_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        toolbar_view.set_content(outer_vbox)
+
+        main_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        main_hbox.set_vexpand(True)
+        outer_vbox.append(main_hbox)
+
+        self._lib_box = self._build_library_sidebar()
+        main_hbox.append(self._lib_box)
+
+        center_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        center_vbox.set_hexpand(True)
+        center_vbox.set_vexpand(True)
+        main_hbox.append(center_vbox)
+
+        self._visualizer = PianoVisualizer(
+            on_note_on=self._engine.live_note_on,
+            on_note_off=self._engine.live_note_off,
+        )
+        center_vbox.append(self._visualizer)
+        center_vbox.append(self._build_info_strip())
+
+        self._inspector_box = self._build_inspector_panel()
+        main_hbox.append(self._inspector_box)
+
+        outer_vbox.append(self._build_transport_bar())
+
+    def _build_library_sidebar(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.add_css_class("gv-sidebar")
+        box.set_size_request(260, -1)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top_row.set_margin_top(10)
+        top_row.set_margin_start(10)
+        top_row.set_margin_end(10)
+        lbl = Gtk.Label(label="MIDI LIBRARY")
+        lbl.add_css_class("gv-section-label")
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        top_row.append(lbl)
+
+        self._lib_count_lbl = Gtk.Label(label="0")
+        self._lib_count_lbl.add_css_class("gv-song-meta")
+        top_row.append(self._lib_count_lbl)
+
+        add_folder_btn = Gtk.Button(icon_name="folder-new-symbolic")
+        add_folder_btn.add_css_class("flat")
+        add_folder_btn.set_tooltip_text("Add MIDI Folder")
+        add_folder_btn.connect("clicked", self._on_add_folder_clicked)
+        top_row.append(add_folder_btn)
+        box.append(top_row)
+
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text("Search pieces...")
+        self._search_entry.set_margin_start(10)
+        self._search_entry.set_margin_end(10)
+        self._search_entry.connect("search-changed", lambda _e: self._rebuild_library_list())
+        box.append(self._search_entry)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.append(scroll)
+
+        self._lib_listbox = Gtk.ListBox()
+        self._lib_listbox.add_css_class("gv-library-list")
+        self._lib_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._lib_listbox.connect("row-activated", self._on_library_row_activated)
+        placeholder = Gtk.Label(label="No MIDI files yet\nClick Open MIDI or drop files here")
+        placeholder.add_css_class("gv-song-meta")
+        placeholder.set_justify(Gtk.Justification.CENTER)
+        placeholder.set_margin_top(28)
+        placeholder.set_margin_bottom(28)
+        placeholder.set_margin_start(12)
+        placeholder.set_margin_end(12)
+        self._lib_listbox.set_placeholder(placeholder)
+        scroll.set_child(self._lib_listbox)
+        return box
+
+    def _build_info_strip(self) -> Gtk.Widget:
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        strip.add_css_class("gv-info-strip")
+
+        self._bpm_pill = Gtk.Label(label="120 BPM")
+        self._bpm_pill.add_css_class("gv-stat-pill")
+        self._ts_pill = Gtk.Label(label="4/4")
+        self._ts_pill.add_css_class("gv-stat-pill")
+        self._voices_pill = Gtk.Label(label="Voices: 0 / 512")
+        self._voices_pill.add_css_class("gv-stat-pill")
+        self._pedal_pill = Gtk.Label(label="DAMPER PEDAL")
+        self._pedal_pill.add_css_class("gv-stat-pill")
+        self._human_pill = Gtk.Label(label="VIRTUOSO")
+        self._human_pill.add_css_class("gv-stat-pill")
+        self._human_pill.set_visible(self._humanize_cfg.enabled)
+        self._transpose_pill = Gtk.Label(label="0 st")
+        self._transpose_pill.add_css_class("gv-stat-pill")
+        self._transpose_pill.set_visible(False)
+
+        strip.append(self._bpm_pill)
+        strip.append(self._ts_pill)
+        strip.append(self._voices_pill)
+        strip.append(self._pedal_pill)
+        strip.append(self._human_pill)
+        strip.append(self._transpose_pill)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        strip.append(spacer)
+
+        hint = Gtk.Label(label="Click keys to audition")
+        hint.add_css_class("gv-song-meta")
+        strip.append(hint)
+
+        self._vu_meter = StereoVuMeter()
+        strip.append(self._vu_meter)
+        return strip
+
+    def _build_inspector_panel(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.add_css_class("gv-inspector")
+        box.set_size_request(350, -1)
+
+        stack = Gtk.Stack()
+        stack.set_vexpand(True)
+        stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(stack)
+        switcher.set_halign(Gtk.Align.CENTER)
+        switcher.set_margin_top(8)
+        switcher.set_margin_bottom(2)
+        box.append(switcher)
+        box.append(stack)
+
+        stack.add_titled(self._build_vst_banks_tab(), "vst", "VST & Banks")
+        stack.add_titled(self._build_humanize_space_tab(), "space", "Humanize & EQ")
+        stack.add_titled(self._build_tracks_tab(), "tracks", "Tracks")
+        return box
+
+    def _build_vst_banks_tab(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vbox.set_margin_top(8)
+        vbox.set_margin_bottom(14)
+        vbox.set_margin_start(12)
+        vbox.set_margin_end(12)
+        scroll.set_child(vbox)
+
+        # 1. Concert Piano SoundFont
+        hdr1 = Gtk.Label(label="CONCERT PIANO SOUNDFONT")
+        hdr1.add_css_class("gv-section-label")
+        hdr1.set_halign(Gtk.Align.START)
+        vbox.append(hdr1)
+
+        self._piano_sf_names = [n for n, _ in self._piano_sfs]
+        self._piano_sf_paths = [p for _, p in self._piano_sfs]
+        self._piano_sf_dd = Gtk.DropDown.new_from_strings(self._piano_sf_names or ["None"])
+        if self._active_piano_sf in self._piano_sf_paths:
+            self._piano_sf_dd.set_selected(self._piano_sf_paths.index(self._active_piano_sf))
+        self._piano_sf_dd.connect("notify::selected", self._on_piano_sf_selected)
+        vbox.append(self._piano_sf_dd)
+
+        # 2. Orchestra / GM Bank
+        hdr2 = Gtk.Label(label="ORCHESTRA & BAND GM BANK")
+        hdr2.add_css_class("gv-section-label")
+        hdr2.set_halign(Gtk.Align.START)
+        vbox.append(hdr2)
+
+        self._gm_sf_names = [n for n, _ in self._gm_sfs]
+        self._gm_sf_paths = [p for _, p in self._gm_sfs]
+        self._gm_sf_dd = Gtk.DropDown.new_from_strings(self._gm_sf_names or ["None"])
+        if self._active_gm_sf in self._gm_sf_paths:
+            self._gm_sf_dd.set_selected(self._gm_sf_paths.index(self._active_gm_sf))
+        self._gm_sf_dd.connect("notify::selected", self._on_gm_sf_selected)
+        vbox.append(self._gm_sf_dd)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        custom_sf_btn = Gtk.Button(label="Load .sf2/.sf3...")
+        custom_sf_btn.set_hexpand(True)
+        custom_sf_btn.connect("clicked", self._on_load_custom_sf_clicked)
+        custom_plug_btn = Gtk.Button(label="Load .vst3/.clap...")
+        custom_plug_btn.set_hexpand(True)
+        custom_plug_btn.connect("clicked", self._on_load_custom_plugin_clicked)
+        btn_row.append(custom_sf_btn)
+        btn_row.append(custom_plug_btn)
+        vbox.append(btn_row)
+
+        force_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        force_lbl = Gtk.Label(label="Force Solo Grand Piano")
+        force_lbl.set_tooltip_text("Play all melodic tracks on the Concert Piano instead of GM instruments")
+        force_lbl.set_hexpand(True)
+        force_lbl.set_halign(Gtk.Align.START)
+        self._force_switch = Gtk.Switch(active=self._force_piano)
+        self._force_switch.connect("notify::active", self._on_force_piano_toggled)
+        force_row.append(force_lbl)
+        force_row.append(self._force_switch)
+        vbox.append(force_row)
+
+        vbox.append(Gtk.Separator())
+
+        # 3. Global VST3 / CLAP Instrument Override
+        hdr3 = Gtk.Label(label="VST3 / CLAP INSTRUMENT OVERRIDE")
+        hdr3.add_css_class("gv-section-label")
+        hdr3.set_halign(Gtk.Align.START)
+        vbox.append(hdr3)
+
+        self._inst_dd = Gtk.DropDown.new_from_strings(
+            ["Off — Use Studio SoundFonts"] + [p.display_name for p in self._inst_plugins]
+        )
+        self._inst_dd.connect("notify::selected", self._on_global_inst_selected)
+        vbox.append(self._inst_dd)
+
+        vbox.append(Gtk.Separator())
+
+        # 4. Master Studio FX Plugin (VST3 / CLAP)
+        hdr4 = Gtk.Label(label="MASTER STUDIO VST3 / CLAP FX")
+        hdr4.add_css_class("gv-section-label")
+        hdr4.set_halign(Gtk.Align.START)
+        vbox.append(hdr4)
+
+        self._fx_dd = Gtk.DropDown.new_from_strings(
+            ["Built-in Hadamard FDN Hall"] + [p.display_name for p in self._fx_plugins]
+        )
+        self._fx_dd.connect("notify::selected", self._on_master_fx_selected)
+        vbox.append(self._fx_dd)
+
+        self._fx_params_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vbox.append(self._fx_params_box)
+        return scroll
+
+    def _build_humanize_space_tab(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vbox.set_margin_top(8)
+        vbox.set_margin_bottom(14)
+        vbox.set_margin_start(12)
+        vbox.set_margin_end(12)
+        scroll.set_child(vbox)
+
+        # Virtuoso Human Pianist Engine
+        hum_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hum_lbl = Gtk.Label(label="VIRTUOSO HUMAN PIANIST")
+        hum_lbl.add_css_class("gv-section-label")
+        hum_lbl.set_hexpand(True)
+        hum_lbl.set_halign(Gtk.Align.START)
+        self._hum_switch = Gtk.Switch(active=self._humanize_cfg.enabled)
+        self._hum_switch.connect("notify::active", self._on_humanize_toggled)
+        hum_row.append(hum_lbl)
+        hum_row.append(self._hum_switch)
+        vbox.append(hum_row)
+
+        self._add_hum_slider(vbox, "amount", "Human Feel & Chord Roll", 0.0, 1.0, 0.02, lambda v: f"{int(round(v * 100))}%")
+        self._add_hum_slider(vbox, "melody_voicing", "Melody Voicing", 0.0, 1.0, 0.02, lambda v: f"{int(round(v * 100))}%")
+        self._add_hum_slider(vbox, "legato_amount", "Legato Overlap", 0.0, 1.0, 0.02, lambda v: f"{int(round(v * 100))}%")
+
+        pedal_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pedal_lbl = Gtk.Label(label="Smart Auto-Pedal")
+        pedal_lbl.add_css_class("gv-slider-label")
+        pedal_lbl.set_hexpand(True)
+        pedal_lbl.set_halign(Gtk.Align.START)
+        self._pedal_modes = ["auto", "always", "off"]
+        self._pedal_dd = Gtk.DropDown.new_from_strings(["Auto (When Dry)", "Always Enhance", "Off (Original)"])
+        if self._humanize_cfg.auto_pedal_mode in self._pedal_modes:
+            self._pedal_dd.set_selected(self._pedal_modes.index(self._humanize_cfg.auto_pedal_mode))
+        self._pedal_dd.connect("notify::selected", self._on_auto_pedal_changed)
+        pedal_row.append(pedal_lbl)
+        pedal_row.append(self._pedal_dd)
+        vbox.append(pedal_row)
+
+        vbox.append(Gtk.Separator())
+
+        # Acoustic Space Presets & Mastering EQ
+        pre_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pre_hdr = Gtk.Label(label="ACOUSTIC SPACE & TONE")
+        pre_hdr.add_css_class("gv-section-label")
+        pre_hdr.set_hexpand(True)
+        pre_hdr.set_halign(Gtk.Align.START)
+        reset_btn = Gtk.Button(label="Reset")
+        reset_btn.add_css_class("flat")
+        reset_btn.connect("clicked", lambda _b: self._apply_preset(self._current_preset))
+        pre_hdr_row.append(pre_hdr)
+        pre_hdr_row.append(reset_btn)
+        vbox.append(pre_hdr_row)
+
+        self._preset_names = list(ACOUSTIC_PRESETS.keys())
+        self._preset_dropdown = Gtk.DropDown.new_from_strings(self._preset_names)
+        if self._current_preset in self._preset_names:
+            self._preset_dropdown.set_selected(self._preset_names.index(self._current_preset))
+        self._preset_dropdown.connect("notify::selected", self._on_preset_selected)
+        vbox.append(self._preset_dropdown)
+
+        self._add_slider(vbox, "sympathetic", "Sympathetic Resonance", 0.0, 1.0, 0.01, lambda v: f"{int(round(v * 100))}%")
+        self._add_slider(vbox, "warmth_db", "Warmth & Analog Wood", -6.0, 6.0, 0.2, lambda v: f"{v:+.1f} dB")
+        self._add_slider(vbox, "brilliance_db", "Brilliance (2.8 kHz)", -6.0, 6.0, 0.2, lambda v: f"{v:+.1f} dB")
+        self._add_slider(vbox, "air_db", "Air / Sparkle (9.5 kHz)", -6.0, 6.0, 0.2, lambda v: f"{v:+.1f} dB")
+        self._add_slider(vbox, "stereo_width", "Stereo Width", 0.4, 1.5, 0.02, lambda v: f"{int(round(v * 100))}%")
+
+        self._vel_dropdown = Gtk.DropDown.new_from_strings(VELOCITY_CURVES)
+        self._vel_dropdown.set_selected(self._dsp_cfg.velocity_curve)
+        self._vel_dropdown.connect("notify::selected", self._on_vel_curve_selected)
+        vbox.append(self._vel_dropdown)
+
+        vbox.append(Gtk.Separator())
+        fdn_hdr = Gtk.Label(label="BUILT-IN HALL (WHEN NO VST FX)")
+        fdn_hdr.add_css_class("gv-section-label")
+        fdn_hdr.set_halign(Gtk.Align.START)
+        vbox.append(fdn_hdr)
+        self._add_slider(vbox, "reverb_mix", "Hall Mix", 0.0, 0.70, 0.01, lambda v: f"{int(round(v * 100))}%")
+        self._add_slider(vbox, "reverb_decay", "Hall Decay", 0.3, 6.0, 0.05, lambda v: f"{v:.2f} s")
+        self._add_slider(vbox, "reverb_size", "Room Size", 0.5, 1.5, 0.01, lambda v: f"{int(round(v * 100))}%")
+        return scroll
+
+    def _add_hum_slider(
+        self,
+        parent: Gtk.Box,
+        attr: str,
+        title: str,
+        vmin: float,
+        vmax: float,
+        step: float,
+        fmt_fn: Callable[[float], str],
+    ) -> None:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        lbl = Gtk.Label(label=title)
+        lbl.add_css_class("gv-slider-label")
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        val_lbl = Gtk.Label(label=fmt_fn(getattr(self._humanize_cfg, attr)))
+        val_lbl.add_css_class("gv-slider-value")
+        hdr.append(lbl)
+        hdr.append(val_lbl)
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, vmin, vmax, step)
+        scale.set_draw_value(False)
+        scale.set_value(getattr(self._humanize_cfg, attr))
+        scale.connect("value-changed", self._on_hum_slider_changed, attr, val_lbl, fmt_fn)
+
+        wrap.append(hdr)
+        wrap.append(scale)
+        parent.append(wrap)
+
+    def _add_slider(
+        self,
+        parent: Gtk.Box,
+        attr: str,
+        title: str,
+        vmin: float,
+        vmax: float,
+        step: float,
+        fmt_fn: Callable[[float], str],
+    ) -> None:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        lbl = Gtk.Label(label=title)
+        lbl.add_css_class("gv-slider-label")
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        val_lbl = Gtk.Label(label=fmt_fn(getattr(self._dsp_cfg, attr)))
+        val_lbl.add_css_class("gv-slider-value")
+        hdr.append(lbl)
+        hdr.append(val_lbl)
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, vmin, vmax, step)
+        scale.set_draw_value(False)
+        scale.set_value(getattr(self._dsp_cfg, attr))
+        scale.connect("value-changed", self._on_dsp_slider_changed, attr, val_lbl, fmt_fn)
+
+        wrap.append(hdr)
+        wrap.append(scale)
+        parent.append(wrap)
+        self._slider_updaters[attr] = (scale, val_lbl, fmt_fn)
+
+    def _build_tracks_tab(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._tracks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._tracks_box.set_margin_top(10)
+        self._tracks_box.set_margin_bottom(14)
+        self._tracks_box.set_margin_start(10)
+        self._tracks_box.set_margin_end(10)
+        scroll.set_child(self._tracks_box)
+        return scroll
+
+    def _build_transport_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        bar.add_css_class("gv-transport-bar")
+
+        t_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._elapsed_lbl = Gtk.Label(label="00:00")
+        self._elapsed_lbl.add_css_class("gv-time-label")
+        self._scrubber = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 0.1)
+        self._scrubber.set_draw_value(False)
+        self._scrubber.set_hexpand(True)
+        self._scrubber.connect("change-value", self._on_scrub_change_value)
+        self._total_lbl = Gtk.Label(label="00:00")
+        self._total_lbl.add_css_class("gv-time-label")
+
+        self._btn_a = Gtk.Button(label="A")
+        self._btn_a.set_tooltip_text("Set A-B Loop Start")
+        self._btn_a.connect("clicked", self._on_set_a)
+        self._btn_b = Gtk.Button(label="B")
+        self._btn_b.set_tooltip_text("Set A-B Loop End")
+        self._btn_b.connect("clicked", self._on_set_b)
+        self._btn_ab_clear = Gtk.Button(icon_name="edit-clear-symbolic")
+        self._btn_ab_clear.set_tooltip_text("Clear A-B Loop")
+        self._btn_ab_clear.set_sensitive(False)
+        self._btn_ab_clear.connect("clicked", lambda _b: self._clear_ab_loop())
+
+        t_row.append(self._elapsed_lbl)
+        t_row.append(self._scrubber)
+        t_row.append(self._total_lbl)
+        t_row.append(self._btn_a)
+        t_row.append(self._btn_b)
+        t_row.append(self._btn_ab_clear)
+        bar.append(t_row)
+
+        c_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tempo_lbl = Gtk.Label(label="Tempo")
+        tempo_lbl.add_css_class("gv-song-meta")
+        self._tempo_scale_widget = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.5, 1.5, 0.05)
+        self._tempo_scale_widget.set_size_request(105, -1)
+        self._tempo_scale_widget.set_draw_value(False)
+        self._tempo_scale_widget.set_value(1.0)
+        self._tempo_scale_widget.connect("value-changed", self._on_tempo_changed)
+        self._tempo_reset_btn = Gtk.Button(label="100%")
+        self._tempo_reset_btn.add_css_class("flat")
+        self._tempo_reset_btn.set_tooltip_text("Click to reset tempo to 100%")
+        self._tempo_reset_btn.connect("clicked", lambda _b: self._tempo_scale_widget.set_value(1.0))
+
+        tr_minus = Gtk.Button(label="−")
+        tr_minus.add_css_class("flat")
+        tr_minus.connect("clicked", lambda _b: self._set_transpose(self._transpose - 1))
+        self._tr_lbl = Gtk.Button(label="0 st")
+        self._tr_lbl.add_css_class("flat")
+        self._tr_lbl.connect("clicked", lambda _b: self._set_transpose(0))
+        tr_plus = Gtk.Button(label="+")
+        tr_plus.add_css_class("flat")
+        tr_plus.connect("clicked", lambda _b: self._set_transpose(self._transpose + 1))
+
+        left_box.append(tempo_lbl)
+        left_box.append(self._tempo_scale_widget)
+        left_box.append(self._tempo_reset_btn)
+        left_box.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        left_box.append(tr_minus)
+        left_box.append(self._tr_lbl)
+        left_box.append(tr_plus)
+        c_row.append(left_box)
+
+        mid_spacer1 = Gtk.Box()
+        mid_spacer1.set_hexpand(True)
+        c_row.append(mid_spacer1)
+
+        trans_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._shuffle_btn = Gtk.ToggleButton(icon_name="media-playlist-shuffle-symbolic")
+        self._shuffle_btn.add_css_class("flat")
+        self._shuffle_btn.connect("toggled", lambda b: setattr(self, "_shuffle_enabled", b.get_active()))
+
+        prev_btn = Gtk.Button(icon_name="media-skip-backward-symbolic")
+        prev_btn.add_css_class("flat")
+        prev_btn.connect("clicked", lambda _b: self._play_prev())
+
+        stop_btn = Gtk.Button(icon_name="media-playback-stop-symbolic")
+        stop_btn.add_css_class("flat")
+        stop_btn.connect("clicked", lambda _b: self._stop_playback())
+
+        self._play_btn = Gtk.Button(icon_name="media-playback-start-symbolic")
+        self._play_btn.add_css_class("gv-play-btn")
+        self._play_btn.connect("clicked", lambda _b: self._toggle_play_pause())
+
+        next_btn = Gtk.Button(icon_name="media-skip-forward-symbolic")
+        next_btn.add_css_class("flat")
+        next_btn.connect("clicked", lambda _b: self._play_next())
+
+        self._loop_btn = Gtk.ToggleButton(icon_name="media-playlist-repeat-symbolic")
+        self._loop_btn.add_css_class("flat")
+        self._loop_btn.connect("toggled", self._on_loop_toggled)
+
+        trans_box.append(self._shuffle_btn)
+        trans_box.append(prev_btn)
+        trans_box.append(stop_btn)
+        trans_box.append(self._play_btn)
+        trans_box.append(next_btn)
+        trans_box.append(self._loop_btn)
+        c_row.append(trans_box)
+
+        mid_spacer2 = Gtk.Box()
+        mid_spacer2.set_hexpand(True)
+        c_row.append(mid_spacer2)
+
+        vol_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        vol_icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic")
+        self._vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.25, 0.02)
+        self._vol_scale.set_size_request(115, -1)
+        self._vol_scale.set_draw_value(False)
+        self._vol_scale.set_value(self._dsp_cfg.volume)
+        self._vol_scale.connect("value-changed", self._on_volume_changed)
+        self._vol_lbl = Gtk.Label(label=f"{int(round(self._dsp_cfg.volume * 100))}%")
+        self._vol_lbl.add_css_class("gv-slider-value")
+        self._vol_lbl.set_width_chars(4)
+        vol_box.append(vol_icon)
+        vol_box.append(self._vol_scale)
+        vol_box.append(self._vol_lbl)
+        c_row.append(vol_box)
+
+        bar.append(c_row)
+        return bar
+
+    # ------------------------------------------------------------------ Master FX & Plugins
+    def _init_default_master_fx(self) -> None:
+        saved_fx = self._settings.get("master_fx", "AUTO")
+        if saved_fx is None:
+            self._fx_dd.set_selected(0)
+            return
+        if isinstance(saved_fx, dict):
+            p = saved_fx.get("path", "")
+            idx = int(saved_fx.get("index", 0))
+            for i, ent in enumerate(self._fx_plugins):
+                if ent.path == p and ent.plugin_index == idx:
+                    self._fx_dd.set_selected(i + 1)
+                    return
+        # Default: Dragonfly Hall Reverb [CLAP] if discovered
+        if self._fx_plugins:
+            self._fx_dd.set_selected(1)
+
+    def _on_master_fx_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        sel = int(dropdown.get_selected())
+        if sel == 0:
+            self._engine.set_master_fx("", 0)
+            self._active_master_fx = None
+            self._rebuild_fx_params_ui()
+            self._save_settings()
+            return
+        idx = sel - 1
+        if 0 <= idx < len(self._fx_plugins):
+            ent = self._fx_plugins[idx]
+            if self._engine.set_master_fx(ent.path, ent.plugin_index):
+                self._active_master_fx = (ent.path, ent.plugin_index)
+                self._tune_dragonfly_defaults(ent)
+                self._rebuild_fx_params_ui()
+                self._save_settings()
+                self._toast(f"Master FX: {ent.display_name}")
+            else:
+                self._toast(f"Failed to load {ent.display_name}")
+                dropdown.set_selected(0)
+
+    def _tune_dragonfly_defaults(self, ent: PluginEntry) -> None:
+        if "dragonfly" not in ent.name.lower():
+            return
+        params = self._engine.get_master_fx_params()
+        for p in params:
+            low = p.name.lower()
+            span = p.max_val - p.min_val
+            if span <= 0:
+                continue
+            # Set warm musical concert hall defaults
+            if "dry" in low:
+                self._engine.set_master_fx_param(p.id, p.min_val + span * 0.85)
+            elif "early" in low and "level" in low:
+                self._engine.set_master_fx_param(p.id, p.min_val + span * 0.14)
+            elif "late" in low and "level" in low:
+                self._engine.set_master_fx_param(p.id, p.min_val + span * 0.24)
+            elif "decay" in low:
+                self._engine.set_master_fx_param(p.id, min(p.max_val, max(p.min_val, 2.2 if p.max_val > 2.5 else p.min_val + span * 0.35)))
+
+    def _rebuild_fx_params_ui(self) -> None:
+        child = self._fx_params_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._fx_params_box.remove(child)
+            child = nxt
+
+        if not self._active_master_fx:
+            return
+        params = self._engine.get_master_fx_params()
+        for p in params[:10]:
+            wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            lbl = Gtk.Label(label=p.name)
+            lbl.add_css_class("gv-slider-label")
+            lbl.set_hexpand(True)
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            val_lbl = Gtk.Label(label=f"{p.current_val:.2f}")
+            val_lbl.add_css_class("gv-slider-value")
+            hdr.append(lbl)
+            hdr.append(val_lbl)
+
+            step = max(1e-4, (p.max_val - p.min_val) / 100.0)
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, p.min_val, p.max_val, step)
+            sc.set_draw_value(False)
+            sc.set_value(p.current_val)
+            sc.connect("value-changed", self._on_fx_param_changed, p.id, val_lbl)
+            wrap.append(hdr)
+            wrap.append(sc)
+            self._fx_params_box.append(wrap)
+
+    def _on_fx_param_changed(self, scale: Gtk.Scale, param_id: int, val_lbl: Gtk.Label) -> None:
+        v = scale.get_value()
+        val_lbl.set_text(f"{v:.2f}")
+        self._engine.set_master_fx_param(param_id, v)
+
+    def _on_global_inst_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        sel = int(dropdown.get_selected())
+        if sel == 0:
+            self._engine.set_track_plugin(-1, "", 0)
+            self._active_global_inst = None
+            self._now_badge_lbl.set_text(self._short_sf_name(self._active_piano_sf))
+            return
+        idx = sel - 1
+        if 0 <= idx < len(self._inst_plugins):
+            ent = self._inst_plugins[idx]
+            if self._engine.set_track_plugin(-1, ent.path, ent.plugin_index):
+                self._active_global_inst = (ent.path, ent.plugin_index)
+                self._now_badge_lbl.set_text(ent.name[:18])
+                self._toast(f"Global VST/CLAP: {ent.display_name}")
+            else:
+                self._toast(f"Failed to load {ent.display_name}")
+                dropdown.set_selected(0)
+
+    # ------------------------------------------------------------------ Library & Loading
+    def _rescan_library(self) -> None:
+        seen = set()
+        items: List[LibraryEntry] = []
+        for folder in self._midi_folders:
+            if not os.path.isdir(folder):
+                continue
+            for fn in sorted(os.listdir(folder), key=str.lower):
+                if fn.lower().endswith((".mid", ".midi")):
+                    full = os.path.realpath(os.path.join(folder, fn))
+                    if full not in seen:
+                        seen.add(full)
+                        items.append(LibraryEntry(full))
+        self._library = items
+        self._rebuild_library_list()
+
+    def _rebuild_library_list(self) -> None:
+        child = self._lib_listbox.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._lib_listbox.remove(child)
+            child = nxt
+
+        query = self._search_entry.get_text().strip().lower()
+        self._filtered_indices.clear()
+        for idx, entry in enumerate(self._library):
+            if query and query not in entry.title.lower() and query not in entry.filename.lower():
+                continue
+            self._filtered_indices.append(idx)
+
+            row = Gtk.ListBoxRow()
+            row.add_css_class("gv-library-row")
+            if idx == self._current_song_idx:
+                row.add_css_class("active-song")
+            row._lib_idx = idx  # type: ignore[attr-defined]
+
+            rbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tlbl = Gtk.Label(label=entry.title)
+            tlbl.add_css_class("gv-song-title")
+            tlbl.set_halign(Gtk.Align.START)
+            tlbl.set_ellipsize(Pango.EllipsizeMode.END)
+            rbox.append(tlbl)
+
+            sub = entry.duration_str if entry.duration_str else "MIDI Sequence"
+            mlbl = Gtk.Label(label=sub)
+            mlbl.add_css_class("gv-song-meta")
+            mlbl.set_halign(Gtk.Align.START)
+            rbox.append(mlbl)
+
+            row.set_child(rbox)
+            self._lib_listbox.append(row)
+
+        self._lib_count_lbl.set_text(str(len(self._filtered_indices)))
+
+    def _on_library_row_activated(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        idx = getattr(row, "_lib_idx", -1)
+        if 0 <= idx < len(self._library):
+            self._load_song_index(idx, autoplay=True)
+
+    def _reload_events_with_humanizer(self, preserve_pos: bool = False) -> None:
+        if not self._current_midi:
+            return
+        st = self._engine.poll_state()
+        was_playing = bool(st.is_playing)
+        old_pos = st.current_time
+        events = humanize_midi_events(self._current_midi, self._humanize_cfg, self._force_piano)
+        dur = max(self._current_midi.duration_sec, max((e.time_sec for e in events), default=0.0))
+        self._engine.load_events(events, dur)
+        if preserve_pos:
+            self._engine.seek(min(dur, old_pos))
+            if was_playing:
+                self._engine.play()
+
+    def _load_song_index(self, idx: int, autoplay: bool = True) -> None:
+        if not (0 <= idx < len(self._library)):
+            return
+        entry = self._library[idx]
+        try:
+            parsed = parse_midi(entry.filepath)
+        except Exception as exc:
+            self._toast(f"Failed to parse MIDI: {exc}")
+            return
+
+        self._current_song_idx = idx
+        self._current_midi = parsed
+        entry.duration_str = f"{fmt_time(parsed.duration_sec)} • {int(round(parsed.initial_bpm))} BPM • {len(parsed.tracks)} trk"
+
+        self._clear_ab_loop(silent=True)
+        self._muted_tracks.clear()
+        self._solo_tracks.clear()
+        for t_idx in list(self._track_plugins.keys()):
+            self._engine.set_track_plugin(t_idx, "", 0)
+        self._track_plugins.clear()
+
+        self._engine.clear_track_states()
+        self._reload_events_with_humanizer(preserve_pos=False)
+        self._visualizer.set_midi_data(parsed.notes, parsed.bar_times, parsed.tracks)
+        self._rebuild_tracks_panel(parsed)
+
+        self._now_title_lbl.set_text(parsed.title)
+        self._bpm_pill.set_text(f"{parsed.initial_bpm:.0f} BPM")
+        self._ts_pill.set_text(f"{parsed.time_sig[0]}/{parsed.time_sig[1]}")
+        self._total_lbl.set_text(fmt_time(parsed.duration_sec))
+        self._elapsed_lbl.set_text("00:00")
+
+        self._updating_ui = True
+        self._scrubber.set_range(0.0, max(1.0, parsed.duration_sec))
+        self._scrubber.set_value(0.0)
+        self._updating_ui = False
+
+        self._rebuild_library_list()
+        if autoplay:
+            self._engine.play()
+
+    def _rebuild_tracks_panel(self, parsed: ParsedMidi) -> None:
+        child = self._tracks_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._tracks_box.remove(child)
+            child = nxt
+
+        if not parsed.tracks:
+            lbl = Gtk.Label(label="No note tracks found.")
+            lbl.add_css_class("gv-song-meta")
+            self._tracks_box.append(lbl)
+            return
+
+        plugin_labels = ["Auto SoundFont"] + [p.display_name for p in self._inst_plugins]
+
+        for trk in parsed.tracks:
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            outer.add_css_class("gv-track-card")
+
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            swatch = Gtk.DrawingArea()
+            swatch.set_content_width(10)
+            swatch.set_content_height(32)
+            col = trk.color_hex
+            swatch.set_draw_func(lambda _a, cr, w, h, c=col: self._draw_swatch(cr, w, h, c))
+            card.append(swatch)
+
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            info.set_hexpand(True)
+            tname = Gtk.Label(label=trk.name)
+            tname.add_css_class("gv-song-title")
+            tname.set_halign(Gtk.Align.START)
+            tname.set_ellipsize(Pango.EllipsizeMode.END)
+
+            inst_txt = "Grand Piano" if (self._force_piano and trk.channel != 9) else trk.instrument_name
+            sub = Gtk.Label(label=f"{inst_txt} • {trk.note_count} notes")
+            sub.add_css_class("gv-song-meta")
+            sub.set_halign(Gtk.Align.START)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            info.append(tname)
+            info.append(sub)
+            card.append(info)
+
+            mute_btn = Gtk.ToggleButton(label="M")
+            mute_btn.add_css_class("gv-mute-btn")
+            mute_btn.connect("toggled", self._on_track_mute, trk.index)
+
+            solo_btn = Gtk.ToggleButton(label="S")
+            solo_btn.add_css_class("gv-solo-btn")
+            solo_btn.connect("toggled", self._on_track_solo, trk.index)
+
+            card.append(mute_btn)
+            card.append(solo_btn)
+            outer.append(card)
+
+            if self._inst_plugins:
+                plug_dd = Gtk.DropDown.new_from_strings(plugin_labels)
+                plug_dd.connect("notify::selected", self._on_track_plugin_selected, trk.index)
+                outer.append(plug_dd)
+
+            self._tracks_box.append(outer)
+
+    def _on_track_plugin_selected(self, dd: Gtk.DropDown, _pspec, trk_idx: int) -> None:
+        sel = int(dd.get_selected())
+        if sel == 0:
+            self._engine.set_track_plugin(trk_idx, "", 0)
+            self._track_plugins.pop(trk_idx, None)
+            return
+        idx = sel - 1
+        if 0 <= idx < len(self._inst_plugins):
+            ent = self._inst_plugins[idx]
+            if self._engine.set_track_plugin(trk_idx, ent.path, ent.plugin_index):
+                self._track_plugins[trk_idx] = (ent.path, ent.plugin_index)
+                self._toast(f"Track {trk_idx + 1} → {ent.display_name}")
+            else:
+                self._toast(f"Failed to load {ent.display_name}")
+                dd.set_selected(0)
+
+    @staticmethod
+    def _draw_swatch(cr, w: int, h: int, hex_color: str) -> None:
+        hc = hex_color.lstrip("#")
+        r = int(hc[0:2], 16) / 255.0
+        g = int(hc[2:4], 16) / 255.0
+        b = int(hc[4:6], 16) / 255.0
+        cr.set_source_rgb(r, g, b)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+    def _on_track_mute(self, btn: Gtk.ToggleButton, trk_idx: int) -> None:
+        m = btn.get_active()
+        if m:
+            self._muted_tracks.add(trk_idx)
+        else:
+            self._muted_tracks.discard(trk_idx)
+        self._engine.set_track_mute(trk_idx, m)
+        self._visualizer.set_track_states(self._muted_tracks, self._solo_tracks)
+
+    def _on_track_solo(self, btn: Gtk.ToggleButton, trk_idx: int) -> None:
+        s = btn.get_active()
+        if s:
+            self._solo_tracks.add(trk_idx)
+        else:
+            self._solo_tracks.discard(trk_idx)
+        self._engine.set_track_solo(trk_idx, s)
+        self._visualizer.set_track_states(self._muted_tracks, self._solo_tracks)
+
+    # ------------------------------------------------------------------ Humanizer & Acoustics
+    def _on_humanize_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        self._humanize_cfg.enabled = sw.get_active()
+        self._human_pill.set_visible(self._humanize_cfg.enabled)
+        self._reload_events_with_humanizer(preserve_pos=True)
+        self._save_settings()
+
+    def _on_hum_slider_changed(
+        self,
+        scale: Gtk.Scale,
+        attr: str,
+        val_lbl: Gtk.Label,
+        fmt_fn: Callable[[float], str],
+    ) -> None:
+        v = scale.get_value()
+        val_lbl.set_text(fmt_fn(v))
+        setattr(self._humanize_cfg, attr, v)
+        if self._humanize_cfg.enabled:
+            self._reload_events_with_humanizer(preserve_pos=True)
+        self._save_settings()
+
+    def _on_auto_pedal_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        sel = int(dd.get_selected())
+        if 0 <= sel < len(self._pedal_modes):
+            self._humanize_cfg.auto_pedal_mode = self._pedal_modes[sel]
+            if self._humanize_cfg.enabled:
+                self._reload_events_with_humanizer(preserve_pos=True)
+            self._save_settings()
+
+    @staticmethod
+    def _short_sf_name(path: str) -> str:
+        low = os.path.basename(path).lower()
+        if "balwin" in low or "baldwin" in low:
+            return "Baldwin Monarch"
+        if "salamander" in low:
+            return "Salamander C5"
+        if "musescore_general_hq" in low:
+            return "MuseScore HQ"
+        if "ydp" in low:
+            return "YDP Grand"
+        if "generaluser" in low:
+            return "GeneralUser GS"
+        return os.path.splitext(os.path.basename(path))[0][:18] or "Default"
+
+    def _on_piano_sf_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        idx = int(dropdown.get_selected())
+        if 0 <= idx < len(self._piano_sf_paths):
+            path = self._piano_sf_paths[idx]
+            if path != self._active_piano_sf:
+                self._switch_piano_soundfont(path)
+
+    def _on_gm_sf_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        idx = int(dropdown.get_selected())
+        if 0 <= idx < len(self._gm_sf_paths):
+            path = self._gm_sf_paths[idx]
+            if path != self._active_gm_sf and self._engine.set_gm_soundfont(path):
+                self._active_gm_sf = path
+                self._save_settings()
+                self._toast(f"GM Bank: {os.path.basename(path)}")
+
+    def _switch_piano_soundfont(self, path: str) -> None:
+        if not os.path.isfile(path):
+            self._toast("SoundFont file not found")
+            return
+        if self._engine.set_piano_soundfont(path):
+            self._active_piano_sf = path
+            if not self._active_global_inst:
+                self._now_badge_lbl.set_text(self._short_sf_name(path))
+            self._save_settings()
+            self._toast(f"Piano SoundFont: {os.path.basename(path)}")
+        else:
+            self._toast("Failed to load SoundFont")
+
+    def _on_force_piano_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        self._force_piano = sw.get_active()
+        self._engine.set_force_piano(self._force_piano)
+        if self._current_midi:
+            self._reload_events_with_humanizer(preserve_pos=True)
+            self._rebuild_tracks_panel(self._current_midi)
+        self._save_settings()
+
+    def _on_preset_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
+        idx = int(dropdown.get_selected())
+        if 0 <= idx < len(self._preset_names):
+            self._apply_preset(self._preset_names[idx])
+
+    def _apply_preset(self, name: str) -> None:
+        if name not in ACOUSTIC_PRESETS:
+            return
+        self._current_preset = name
+        keep_vol = self._dsp_cfg.volume
+        self._dsp_cfg = DspConfig(**vars(ACOUSTIC_PRESETS[name]))
+        self._dsp_cfg.volume = keep_vol
+        self._engine.set_dsp_config(self._dsp_cfg)
+        self._apply_dsp_to_sliders()
+        self._save_settings()
+        self._toast(f"Preset: {name}")
+
+    def _apply_dsp_to_sliders(self) -> None:
+        self._updating_ui = True
+        try:
+            for attr, (scale, val_lbl, fmt_fn) in self._slider_updaters.items():
+                v = getattr(self._dsp_cfg, attr)
+                scale.set_value(v)
+                val_lbl.set_text(fmt_fn(v))
+            self._vel_dropdown.set_selected(self._dsp_cfg.velocity_curve)
+            self._vol_scale.set_value(self._dsp_cfg.volume)
+            self._vol_lbl.set_text(f"{int(round(self._dsp_cfg.volume * 100))}%")
+        finally:
+            self._updating_ui = False
+
+    def _on_dsp_slider_changed(
+        self,
+        scale: Gtk.Scale,
+        attr: str,
+        val_lbl: Gtk.Label,
+        fmt_fn: Callable[[float], str],
+    ) -> None:
+        v = scale.get_value()
+        val_lbl.set_text(fmt_fn(v))
+        if self._updating_ui:
+            return
+        setattr(self._dsp_cfg, attr, v)
+        self._engine.set_dsp_config(self._dsp_cfg)
+        self._save_settings()
+
+    def _on_vel_curve_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
+        self._dsp_cfg.velocity_curve = int(dropdown.get_selected())
+        self._engine.set_dsp_config(self._dsp_cfg)
+        self._save_settings()
+
+    # ------------------------------------------------------------------ Transport
+    def _toggle_play_pause(self) -> None:
+        st = self._engine.poll_state()
+        if st.is_playing:
+            self._engine.pause()
+        else:
+            if not self._current_midi and self._library:
+                self._load_song_index(0, autoplay=True)
+            else:
+                self._engine.play()
+
+    def _stop_playback(self) -> None:
+        self._engine.stop()
+
+    def _play_next(self) -> None:
+        if not self._library:
+            return
+        if self._shuffle_enabled and len(self._library) > 1:
+            choices = [i for i in range(len(self._library)) if i != self._current_song_idx]
+            nxt = random.choice(choices)
+        else:
+            nxt = (self._current_song_idx + 1) % len(self._library)
+        self._load_song_index(nxt, autoplay=True)
+
+    def _play_prev(self) -> None:
+        if not self._library:
+            return
+        st = self._engine.poll_state()
+        if st.current_time > 3.0:
+            self._engine.seek(0.0)
+            return
+        prv = (self._current_song_idx - 1) % len(self._library)
+        self._load_song_index(prv, autoplay=True)
+
+    def _on_scrub_change_value(self, _scale: Gtk.Scale, _scroll: Gtk.ScrollType, value: float) -> bool:
+        if self._updating_ui or not self._current_midi:
+            return False
+        clamped = max(0.0, min(self._current_midi.duration_sec, value))
+        self._engine.seek(clamped)
+        self._elapsed_lbl.set_text(fmt_time(clamped))
+        return False
+
+    def _on_loop_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self._loop_enabled = btn.get_active()
+        self._engine.set_loop(self._loop_enabled)
+
+    def _on_set_a(self, _btn: Gtk.Button) -> None:
+        st = self._engine.poll_state()
+        self._ab_a = st.current_time
+        self._btn_a.add_css_class("gv-ab-active")
+        self._btn_ab_clear.set_sensitive(True)
+        if self._ab_b is not None and self._ab_b > self._ab_a + 0.1:
+            self._engine.set_ab_loop(True, self._ab_a, self._ab_b)
+            self._toast(f"A-B Loop active: {fmt_time(self._ab_a)} → {fmt_time(self._ab_b)}")
+
+    def _on_set_b(self, _btn: Gtk.Button) -> None:
+        st = self._engine.poll_state()
+        self._ab_b = st.current_time
+        if self._ab_a is None:
+            self._ab_a = 0.0
+            self._btn_a.add_css_class("gv-ab-active")
+        if self._ab_b <= self._ab_a + 0.1:
+            self._toast("Point B must be after Point A")
+            return
+        self._btn_b.add_css_class("gv-ab-active")
+        self._btn_ab_clear.set_sensitive(True)
+        self._engine.set_ab_loop(True, self._ab_a, self._ab_b)
+        self._toast(f"A-B Loop active: {fmt_time(self._ab_a)} → {fmt_time(self._ab_b)}")
+
+    def _clear_ab_loop(self, silent: bool = False) -> None:
+        self._ab_a = None
+        self._ab_b = None
+        self._btn_a.remove_css_class("gv-ab-active")
+        self._btn_b.remove_css_class("gv-ab-active")
+        self._btn_ab_clear.set_sensitive(False)
+        self._engine.set_ab_loop(False, 0.0, 0.0)
+        if not silent:
+            self._toast("A-B Loop cleared")
+
+    def _on_tempo_changed(self, scale: Gtk.Scale) -> None:
+        val = scale.get_value()
+        self._tempo_scale = val
+        self._tempo_reset_btn.set_label(f"{int(round(val * 100))}%")
+        self._engine.set_tempo_scale(val)
+
+    def _set_transpose(self, st: int) -> None:
+        st = max(-12, min(12, st))
+        self._transpose = st
+        self._engine.set_transpose(st)
+        self._tr_lbl.set_label(f"{st:+d} st" if st != 0 else "0 st")
+        self._transpose_pill.set_text(f"Transpose {st:+d} st")
+        self._transpose_pill.set_visible(st != 0)
+
+    def _on_volume_changed(self, scale: Gtk.Scale) -> None:
+        v = scale.get_value()
+        self._dsp_cfg.volume = v
+        self._vol_lbl.set_text(f"{int(round(v * 100))}%")
+        self._engine.set_dsp_config(self._dsp_cfg)
+        self._save_settings()
+
+    # ------------------------------------------------------------------ File Dialogs & DnD
+    def _on_open_midi_clicked(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Open MIDI File")
+        flt = Gtk.FileFilter()
+        flt.set_name("MIDI Files (*.mid, *.midi)")
+        flt.add_pattern("*.mid")
+        flt.add_pattern("*.midi")
+        flt.add_pattern("*.MID")
+        flt.add_pattern("*.MIDI")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dlg.set_filters(store)
+        dlg.open(self, None, self._on_open_midi_done)
+
+    def _on_open_midi_done(self, dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        try:
+            gfile = dlg.open_finish(res)
+            if gfile and gfile.get_path():
+                self.open_external_files([gfile.get_path()])
+        except GLib.Error:
+            pass
+
+    def _on_add_folder_clicked(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Select MIDI Folder")
+        dlg.select_folder(self, None, self._on_add_folder_done)
+
+    def _on_add_folder_done(self, dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        try:
+            gfile = dlg.select_folder_finish(res)
+            if gfile and gfile.get_path():
+                folder = os.path.realpath(gfile.get_path())
+                if folder not in self._midi_folders:
+                    self._midi_folders.append(folder)
+                    self._save_settings()
+                self._rescan_library()
+                self._toast(f"Added folder: {os.path.basename(folder)}")
+        except GLib.Error:
+            pass
+
+    def _on_load_custom_sf_clicked(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Load SoundFont (.sf2 / .sf3)")
+        flt = Gtk.FileFilter()
+        flt.set_name("SoundFonts (*.sf2, *.sf3)")
+        flt.add_pattern("*.sf2")
+        flt.add_pattern("*.sf3")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dlg.set_filters(store)
+        dlg.open(self, None, self._on_custom_sf_done)
+
+    def _on_custom_sf_done(self, dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        try:
+            gf = dlg.open_finish(res)
+            if gf and gf.get_path():
+                self._add_custom_sf_and_select(os.path.realpath(gf.get_path()))
+        except GLib.Error:
+            pass
+
+    def _add_custom_sf_and_select(self, path: str) -> None:
+        if path not in self._piano_sf_paths:
+            label = os.path.splitext(os.path.basename(path))[0]
+            self._piano_sfs.append((label, path))
+            self._piano_sf_names.append(label)
+            self._piano_sf_paths.append(path)
+            self._piano_sf_dd.set_model(Gtk.StringList.new(self._piano_sf_names))
+        self._piano_sf_dd.set_selected(self._piano_sf_paths.index(path))
+        self._switch_piano_soundfont(path)
+
+    def _on_load_custom_plugin_clicked(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileDialog(title="Load VST3 or CLAP Plugin")
+        flt = Gtk.FileFilter()
+        flt.set_name("Audio Plugins (*.vst3, *.clap)")
+        flt.add_pattern("*.clap")
+        flt.add_pattern("*.vst3")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dlg.set_filters(store)
+        dlg.open(self, None, self._on_custom_plugin_done)
+
+    def _on_custom_plugin_done(self, dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        try:
+            gf = dlg.open_finish(res)
+            if gf and gf.get_path():
+                self._register_and_load_plugin(os.path.realpath(gf.get_path()))
+        except GLib.Error:
+            pass
+
+    def _register_and_load_plugin(self, path: str) -> None:
+        entries = self._engine.inspect_plugin_file(path)
+        if not entries:
+            self._toast("Could not load plugin (incompatible or invalid .vst3/.clap)")
+            return
+        added_inst = None
+        added_fx = None
+        for ent in entries:
+            if ent.is_instrument and all((e.path, e.plugin_index) != (ent.path, ent.plugin_index) for e in self._inst_plugins):
+                self._inst_plugins.append(ent)
+                added_inst = ent
+            if ent.is_fx and all((e.path, e.plugin_index) != (ent.path, ent.plugin_index) for e in self._fx_plugins):
+                self._fx_plugins.append(ent)
+                added_fx = ent
+
+        if added_inst:
+            self._inst_dd.set_model(
+                Gtk.StringList.new(["Off — Use Studio SoundFonts"] + [p.display_name for p in self._inst_plugins])
+            )
+            self._inst_dd.set_selected(self._inst_plugins.index(added_inst) + 1)
+        if added_fx and not added_inst:
+            self._fx_dd.set_model(
+                Gtk.StringList.new(["Built-in Hadamard FDN Hall"] + [p.display_name for p in self._fx_plugins])
+            )
+            self._fx_dd.set_selected(self._fx_plugins.index(added_fx) + 1)
+
+    def open_external_files(self, paths: List[str]) -> None:
+        first_midi_idx = -1
+        first_audio = None
+        for raw_p in paths:
+            p = os.path.realpath(raw_p)
+            low = p.lower()
+            if low.endswith((".clap", ".vst3")) and os.path.exists(p):
+                self._register_and_load_plugin(p)
+            elif low.endswith((".sf2", ".sf3")) and os.path.isfile(p):
+                self._add_custom_sf_and_select(p)
+            elif low.endswith(AUDIO_EXTS) and os.path.isfile(p):
+                if first_audio is None:
+                    first_audio = p
+            elif low.endswith((".mid", ".midi")) and os.path.isfile(p):
+                existing = next((i for i, e in enumerate(self._library) if e.filepath == p), -1)
+                if existing < 0:
+                    self._library.insert(0, LibraryEntry(p))
+                    existing = 0
+                if first_midi_idx < 0:
+                    first_midi_idx = existing
+        self._rebuild_library_list()
+        if first_midi_idx >= 0:
+            self._load_song_index(first_midi_idx, autoplay=True)
+        elif first_audio is not None:
+            self._open_ai_transcriber_dialog(initial_audio_path=first_audio)
+
+    def _setup_dnd(self) -> None:
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self._on_drop_files)
+        self.add_controller(drop)
+
+    def _on_drop_files(self, _target: Gtk.DropTarget, value: Gdk.FileList, _x: float, _y: float) -> bool:
+        files = value.get_files()
+        paths = [f.get_path() for f in files if f.get_path()]
+        if paths:
+            self.open_external_files(paths)
+            return True
+        return False
+
+    # ------------------------------------------------------------------ Export Audio
+    def _on_export_clicked(self, _btn: Gtk.Button) -> None:
+        if not self._current_midi:
+            self._toast("Load a MIDI piece first before exporting")
+            return
+
+        dlg = Adw.Dialog(title="Export Studio Master Audio")
+        dlg.set_content_width(420)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        hdr = Gtk.Label(label=f"Render “{self._current_midi.title}”")
+        hdr.add_css_class("gv-song-title")
+        hdr.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(hdr)
+
+        sub = Gtk.Label(label="Uses current SoundFonts, VST3/CLAP plugins, Humanizer & Studio Mastering at 48 kHz.")
+        sub.add_css_class("gv-song-meta")
+        sub.set_wrap(True)
+        box.append(sub)
+
+        formats = [
+            ("FLAC Lossless (24-bit / 48 kHz)", "flac", ".flac"),
+            ("WAV Studio Master (24-bit / 48 kHz)", "wav24", ".wav"),
+            ("MP3 High Quality (320 kbps)", "mp3", ".mp3"),
+        ]
+        fmt_dd = Gtk.DropDown.new_from_strings([f[0] for f in formats])
+        box.append(fmt_dd)
+
+        progress_bar = Gtk.ProgressBar()
+        progress_bar.set_show_text(True)
+        progress_bar.set_visible(False)
+        box.append(progress_bar)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.connect("clicked", lambda _b: dlg.close())
+        render_btn = Gtk.Button(label="Choose Output & Render")
+        render_btn.add_css_class("suggested-action")
+        btn_row.append(cancel_btn)
+        btn_row.append(render_btn)
+        box.append(btn_row)
+
+        def on_render_click(_b: Gtk.Button) -> None:
+            sel = int(fmt_dd.get_selected())
+            _, fmt_code, ext = formats[sel]
+            fdlg = Gtk.FileDialog(title="Save Rendered Audio")
+            base_name = os.path.splitext(os.path.basename(self._current_midi.filepath))[0] + ext
+            fdlg.set_initial_name(base_name)
+
+            def on_save_done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.save_finish(res)
+                    if not gf or not gf.get_path():
+                        return
+                    out_path = gf.get_path()
+                    if not out_path.lower().endswith(ext):
+                        out_path += ext
+                except GLib.Error:
+                    return
+
+                render_btn.set_sensitive(False)
+                fmt_dd.set_sensitive(False)
+                progress_bar.set_visible(True)
+                progress_bar.set_fraction(0.02)
+                progress_bar.set_text("Rendering studio master...")
+
+                def worker() -> None:
+                    try:
+                        def on_prog(p: float) -> None:
+                            GLib.idle_add(progress_bar.set_fraction, p)
+
+                        self._engine.export_audio(out_path, fmt_code, on_prog)
+                        GLib.idle_add(on_success, out_path)
+                    except Exception as exc:
+                        GLib.idle_add(on_error, str(exc))
+
+                def on_success(path: str) -> None:
+                    dlg.close()
+                    self._toast(f"Exported: {os.path.basename(path)}", timeout=5)
+
+                def on_error(err_msg: str) -> None:
+                    render_btn.set_sensitive(True)
+                    fmt_dd.set_sensitive(True)
+                    progress_bar.set_visible(False)
+                    self._toast(f"Export failed: {err_msg}", timeout=6)
+
+                threading.Thread(target=worker, daemon=True).start()
+
+            fdlg.save(self, None, on_save_done)
+
+        render_btn.connect("clicked", on_render_click)
+        dlg.set_child(box)
+        dlg.present(self)
+
+    # ------------------------------------------------------------------ RTX 4060 AI Transcriber
+    def _open_ai_transcriber_dialog(self, initial_audio_path: Optional[str] = None) -> None:
+        if not (os.path.isfile(AI_PYTHON) and os.path.isfile(AI_WORKER)):
+            self._toast("AI Transcriber environment not found in ai_venv/")
+            return
+
+        dlg = Adw.Dialog(title="RTX 4060 AI Audio → MIDI Studio")
+        dlg.set_content_width(500)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        # GPU Status Row
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_lbl = Gtk.Label(label="Neural Audio-to-MIDI Transcription")
+        title_lbl.add_css_class("gv-song-title")
+        title_lbl.set_hexpand(True)
+        title_lbl.set_halign(Gtk.Align.START)
+        gpu_badge = Gtk.Label(label="Detecting GPU...")
+        gpu_badge.add_css_class("gv-now-badge")
+        hdr_row.append(title_lbl)
+        hdr_row.append(gpu_badge)
+        box.append(hdr_row)
+
+        def fetch_gpu() -> None:
+            txt = "CPU Mode"
+            try:
+                out = subprocess.check_output([AI_PYTHON, AI_WORKER, "--gpu-info"], text=True, timeout=6)
+                info = json.loads(out.strip())
+                if info.get("cuda_available"):
+                    name = str(info.get("device_name", "NVIDIA GPU")).replace("NVIDIA GeForce ", "")
+                    vram = info.get("vram_mb", 0)
+                    txt = f"{name} • {vram} MB CUDA"
+            except Exception:
+                pass
+            GLib.idle_add(gpu_badge.set_text, txt)
+
+        threading.Thread(target=fetch_gpu, daemon=True).start()
+
+        # Audio file selection
+        state: Dict[str, Optional[str]] = {
+            "audio": initial_audio_path,
+            "output": (os.path.splitext(initial_audio_path)[0] + "_AI.mid") if initial_audio_path else None,
+        }
+        proc_holder: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
+
+        in_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        in_lbl = Gtk.Label(
+            label=os.path.basename(initial_audio_path) if initial_audio_path else "No audio file selected"
+        )
+        in_lbl.add_css_class("gv-stat-pill")
+        in_lbl.set_hexpand(True)
+        in_lbl.set_halign(Gtk.Align.FILL)
+        in_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        choose_in_btn = Gtk.Button(label="Choose Audio...")
+        in_row.append(in_lbl)
+        in_row.append(choose_in_btn)
+        box.append(in_row)
+
+        out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        out_lbl = Gtk.Label(
+            label=os.path.basename(state["output"]) if state["output"] else "Output MIDI: Auto (_AI.mid)"
+        )
+        out_lbl.add_css_class("gv-song-meta")
+        out_lbl.set_hexpand(True)
+        out_lbl.set_halign(Gtk.Align.START)
+        out_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        choose_out_btn = Gtk.Button(label="Save As...")
+        out_row.append(out_lbl)
+        out_row.append(choose_out_btn)
+        box.append(out_row)
+
+        def on_pick_audio(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Select Audio File (.mp3, .wav, .flac, .ogg, .m4a)")
+            flt = Gtk.FileFilter()
+            flt.set_name("Audio Files")
+            for ext in AUDIO_EXTS:
+                flt.add_pattern(f"*{ext}")
+                flt.add_pattern(f"*{ext.upper()}")
+            st_list = Gio.ListStore.new(Gtk.FileFilter)
+            st_list.append(flt)
+            fd.set_filters(st_list)
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.open_finish(res)
+                    if gf and gf.get_path():
+                        p = os.path.realpath(gf.get_path())
+                        state["audio"] = p
+                        state["output"] = os.path.splitext(p)[0] + "_AI.mid"
+                        in_lbl.set_text(os.path.basename(p))
+                        out_lbl.set_text(os.path.basename(state["output"]))
+                except GLib.Error:
+                    pass
+
+            fd.open(self, None, done)
+
+        def on_pick_out(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Save Transcribed MIDI")
+            if state["output"]:
+                fd.set_initial_name(os.path.basename(state["output"]))
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.save_finish(res)
+                    if gf and gf.get_path():
+                        p = gf.get_path()
+                        if not p.lower().endswith((".mid", ".midi")):
+                            p += ".mid"
+                        state["output"] = p
+                        out_lbl.set_text(os.path.basename(p))
+                except GLib.Error:
+                    pass
+
+            fd.save(self, None, done)
+
+        choose_in_btn.connect("clicked", on_pick_audio)
+        choose_out_btn.connect("clicked", on_pick_out)
+
+        # AI Mode dropdown
+        modes = [
+            ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
+            ("Full Song → Piano Only (Demucs 6-Stem + Transkun v2)", "song-piano"),
+            ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
+            ("Full Song → Multi-Instrument MIDI (Demucs 6-Stem AI)", "multi"),
+        ]
+        mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
+        mode_lbl.add_css_class("gv-section-label")
+        mode_lbl.set_halign(Gtk.Align.START)
+        box.append(mode_lbl)
+        mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
+        box.append(mode_dd)
+
+        opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        clean_modes = [("Balanced Cleanup", "balanced"), ("Strict (Extra Clean)", "strict"), ("Raw / Detailed", "off")]
+        clean_dd = Gtk.DropDown.new_from_strings([c[0] for c in clean_modes])
+        clean_dd.set_hexpand(True)
+
+        split_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        split_lbl = Gtk.Label(label="Split L/R Hand")
+        split_lbl.add_css_class("gv-slider-label")
+        split_sw = Gtk.Switch(active=True)
+        split_box.append(split_lbl)
+        split_box.append(split_sw)
+        opts_row.append(clean_dd)
+        opts_row.append(split_box)
+        box.append(opts_row)
+
+        stage_lbl = Gtk.Label(label="Ready on RTX 4060")
+        stage_lbl.add_css_class("gv-song-meta")
+        stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_visible(False)
+        box.append(stage_lbl)
+
+        prog_bar = Gtk.ProgressBar()
+        prog_bar.set_show_text(True)
+        prog_bar.set_visible(False)
+        box.append(prog_bar)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Cancel")
+        run_btn = Gtk.Button(label="Transcribe on RTX 4060")
+        run_btn.add_css_class("suggested-action")
+        btn_row.append(cancel_btn)
+        btn_row.append(run_btn)
+        box.append(btn_row)
+
+        def on_cancel(_b: Gtk.Button) -> None:
+            p = proc_holder["proc"]
+            if p is not None and p.poll() is None:
+                p.terminate()
+            dlg.close()
+
+        def on_run(_b: Gtk.Button) -> None:
+            audio_p = state["audio"]
+            if not audio_p or not os.path.isfile(audio_p):
+                self._toast("Please choose an audio file first")
+                return
+            out_p = state["output"] or (os.path.splitext(audio_p)[0] + "_AI.mid")
+            mode_val = modes[int(mode_dd.get_selected())][1]
+            clean_val = clean_modes[int(clean_dd.get_selected())][1]
+
+            cmd = [
+                AI_PYTHON,
+                AI_WORKER,
+                audio_p,
+                out_p,
+                "--mode",
+                mode_val,
+                "--clean",
+                clean_val,
+                "--device",
+                "cuda",
+                "--json-progress",
+            ]
+            if split_sw.get_active():
+                cmd.append("--split-hands")
+            else:
+                cmd.append("--no-split-hands")
+
+            run_btn.set_sensitive(False)
+            choose_in_btn.set_sensitive(False)
+            choose_out_btn.set_sensitive(False)
+            mode_dd.set_sensitive(False)
+            stage_lbl.set_visible(True)
+            prog_bar.set_visible(True)
+            prog_bar.set_fraction(0.03)
+            stage_lbl.set_text("Starting AI worker on RTX 4060...")
+
+            def worker() -> None:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                    proc_holder["proc"] = proc
+                    final_summary = None
+                    err_msg = None
+
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                msg = json.loads(line)
+                            except Exception:
+                                continue
+                            mtype = msg.get("type")
+                            if mtype == "progress":
+                                GLib.idle_add(prog_bar.set_fraction, float(msg.get("progress", 0.0)))
+                                GLib.idle_add(stage_lbl.set_text, str(msg.get("stage", "")))
+                            elif mtype == "done":
+                                final_summary = msg
+                            elif mtype == "error":
+                                err_msg = msg.get("error", "Unknown transcription error")
+
+                    rc = proc.wait()
+                    if err_msg:
+                        GLib.idle_add(on_fail, err_msg)
+                    elif rc != 0:
+                        stderr_txt = proc.stderr.read() if proc.stderr else ""
+                        GLib.idle_add(on_fail, stderr_txt[-300:] or f"Worker exited with code {rc}")
+                    elif final_summary:
+                        GLib.idle_add(on_done, final_summary)
+                except Exception as exc:
+                    GLib.idle_add(on_fail, str(exc))
+
+            def on_done(summary: dict) -> None:
+                dlg.close()
+                mid_path = summary["output_midi"]
+                notes_n = summary.get("notes", 0)
+                sec = summary.get("elapsed_sec", 0.0)
+                dev = summary.get("device", "GPU")
+                self.open_external_files([mid_path])
+                self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev})", timeout=5)
+
+            def on_fail(err: str) -> None:
+                run_btn.set_sensitive(True)
+                choose_in_btn.set_sensitive(True)
+                choose_out_btn.set_sensitive(True)
+                mode_dd.set_sensitive(True)
+                stage_lbl.set_text(f"Error: {err}")
+                self._toast(f"Transcription failed: {err}", timeout=6)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        cancel_btn.connect("clicked", on_cancel)
+        run_btn.connect("clicked", on_run)
+        dlg.set_child(box)
+        dlg.present(self)
+
+    # ------------------------------------------------------------------ Shortcuts & Tick
+    def _setup_shortcuts(self) -> None:
+        ctrl = Gtk.EventControllerKey()
+        ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_key_pressed(
+        self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, _state: Gdk.ModifierType
+    ) -> bool:
+        focus = self.get_focus()
+        if isinstance(focus, Gtk.Text):
+            return False
+
+        if keyval == Gdk.KEY_space:
+            self._toggle_play_pause()
+            return True
+        if keyval == Gdk.KEY_Left:
+            st = self._engine.poll_state()
+            self._engine.seek(max(0.0, st.current_time - 5.0))
+            return True
+        if keyval == Gdk.KEY_Right:
+            st = self._engine.poll_state()
+            dur = self._current_midi.duration_sec if self._current_midi else st.duration
+            self._engine.seek(min(dur, st.current_time + 5.0))
+            return True
+        if keyval == Gdk.KEY_Up:
+            self._vol_scale.set_value(min(1.25, self._dsp_cfg.volume + 0.05))
+            return True
+        if keyval == Gdk.KEY_Down:
+            self._vol_scale.set_value(max(0.0, self._dsp_cfg.volume - 0.05))
+            return True
+        if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self._play_next()
+            return True
+        if keyval in (Gdk.KEY_p, Gdk.KEY_P):
+            self._play_prev()
+            return True
+        if keyval in (Gdk.KEY_l, Gdk.KEY_L):
+            self._loop_btn.set_active(not self._loop_btn.get_active())
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self._stop_playback()
+            return True
+        return False
+
+    def _on_ui_tick(self) -> bool:
+        st = self._engine.poll_state()
+
+        is_play = bool(st.is_playing)
+        target_icon = "media-playback-pause-symbolic" if is_play else "media-playback-start-symbolic"
+        if self._play_btn.get_icon_name() != target_icon:
+            self._play_btn.set_icon_name(target_icon)
+
+        self._elapsed_lbl.set_text(fmt_time(st.current_time))
+        self._updating_ui = True
+        self._scrubber.set_value(st.current_time)
+        self._updating_ui = False
+
+        self._voices_pill.set_text(f"Voices: {st.active_voices} / 512")
+        if st.sustain_down:
+            self._pedal_pill.add_css_class("gv-pedal-active")
+        else:
+            self._pedal_pill.remove_css_class("gv-pedal-active")
+
+        self._vu_meter.update_levels(st.peak_l, st.peak_r)
+
+        active_keys = [st.active_keys[i] for i in range(128)]
+        key_tracks = [st.key_tracks[i] for i in range(128)]
+        self._visualizer.update_playback_state(
+            st.current_time, bool(st.sustain_down), active_keys, key_tracks
+        )
+        return True
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        if getattr(self, "_timer_id", None):
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        self._save_settings()
+        self._engine.destroy()
+        return False
+
+
+class GrandVirtuosoApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="io.grandvirtuoso.StudioPlayer",
+            flags=Gio.ApplicationFlags.HANDLES_OPEN,
+        )
+        self._win: Optional[GrandVirtuosoWindow] = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        if os.path.isfile(STYLES_PATH):
+            provider = Gtk.CssProvider()
+            provider.load_from_path(STYLES_PATH)
+            display = Gdk.Display.get_default()
+            if display:
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+
+    def do_activate(self) -> None:
+        if not self._win:
+            self._win = GrandVirtuosoWindow(self)
+        self._win.present()
+
+    def do_open(self, files: List[Gio.File], _n_files: int, _hint: str) -> None:
+        paths = [f.get_path() for f in files if f.get_path()]
+        if not self._win:
+            self._win = GrandVirtuosoWindow(self, initial_files=paths)
+        else:
+            self._win.open_external_files(paths)
+        self._win.present()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    app = GrandVirtuosoApp()
+    return app.run(argv)
