@@ -4,7 +4,6 @@
 
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/base/ipluginbase.h"
-#include "pluginterfaces/base/ustring.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -17,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -264,7 +264,12 @@ public:
     Steinberg::uint32 PLUGIN_API release() override { return 1; }
 
     Steinberg::tresult PLUGIN_API getName(Steinberg::Vst::String128 name) override {
-        Steinberg::UString(name, 128).fromAscii("GrandVirtuoso Studio");
+        static constexpr const char kHostName[] = "GrandVirtuoso Studio";
+        int i = 0;
+        for (; i < 127 && kHostName[i] != '\0'; ++i) {
+            name[i] = static_cast<Steinberg::Vst::TChar>(static_cast<unsigned char>(kHostName[i]));
+        }
+        name[i] = 0;
         return Steinberg::kResultOk;
     }
     Steinberg::tresult PLUGIN_API createInstance(Steinberg::TUID, Steinberg::TUID, void** obj) override {

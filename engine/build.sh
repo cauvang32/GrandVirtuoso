@@ -16,7 +16,6 @@ g++ -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -shared -fPIC \
     "$DIR/grandvirtuoso_engine.cpp" \
     "$SDK_DIR/pluginterfaces/base/funknown.cpp" \
     "$SDK_DIR/pluginterfaces/base/coreiids.cpp" \
-    "$SDK_DIR/pluginterfaces/base/ustring.cpp" \
     -o "$DIR/libgrandvirtuoso_engine.so" \
     -pthread -ldl -lm
 echo "Built: $DIR/libgrandvirtuoso_engine.so"
