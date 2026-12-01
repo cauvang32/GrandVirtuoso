@@ -20,6 +20,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 USER_AGENT = "GrandVirtuoso/2.0"
 
 _DRAGONFLY_VERSION = "3.2.10"
+_SURGE_VERSION = "1.3.4"
 _LILYPOND_VERSION = "2.24.4"
 _YOURMT3_REL = os.path.join(
     "mt3",
@@ -33,7 +34,7 @@ _YOURMT3_REL = os.path.join(
 class AssetSpec:
     key: str
     name: str
-    category: str       # "soundfont" | "plugin" | "sheet" | "ai_runtime" | "ai_model"
+    category: str       # "piano_soundfont" | "soundfont" | "plugin" | "sheet" | "ai_runtime" | "ai_model"
     size_mb: int
     license_name: str
     description: str
@@ -41,6 +42,24 @@ class AssetSpec:
 
 
 ASSET_CATALOG: List[AssetSpec] = [
+    AssetSpec(
+        key="ydp_grand",
+        name="YDP Concert Grand Piano (Warm Yamaha Grand — 113 MB SF2)",
+        category="piano_soundfont",
+        size_mb=35,
+        license_name="CC-BY 3.0",
+        description="Warm concert grand piano extracted from FreePats YDP-20160804.",
+        recommended=True,
+    ),
+    AssetSpec(
+        key="salamander_grand",
+        name="Salamander Grand Piano V3 (Yamaha C5 — 1.2 GB SF2)",
+        category="piano_soundfont",
+        size_mb=296,
+        license_name="CC-BY 3.0",
+        description="Studio-grade 16-velocity sampled Yamaha C5 Concert Grand Piano (1.2 GB extracted).",
+        recommended=False,
+    ),
     AssetSpec(
         key="musescore_sf3",
         name="MuseScore General SoundFont (.sf3)",
@@ -60,12 +79,30 @@ ASSET_CATALOG: List[AssetSpec] = [
         recommended=True,
     ),
     AssetSpec(
+        key="fluidr3_gm",
+        name="FluidR3 GM Uncompressed (.sf2)",
+        category="soundfont",
+        size_mb=126,
+        license_name="MIT",
+        description="Classic uncompressed 141 MB full General MIDI & multi-drum studio SoundFont.",
+        recommended=False,
+    ),
+    AssetSpec(
         key="musescore_sf2",
         name="MuseScore General Uncompressed (.sf2)",
         category="soundfont",
         size_mb=206,
         license_name="MIT",
         description="Uncompressed lossless GM orchestra & studio instrument bank (lowest CPU load).",
+        recommended=False,
+    ),
+    AssetSpec(
+        key="sonatina_orchestra",
+        name="Sonatina Symphonic Orchestra (.sf2)",
+        category="soundfont",
+        size_mb=398,
+        license_name="CC-Sampling+",
+        description="Rich orchestral strings, brass, choir & woodwind samples for cinematic playback.",
         recommended=False,
     ),
     AssetSpec(
@@ -76,6 +113,15 @@ ASSET_CATALOG: List[AssetSpec] = [
         license_name="GPLv3",
         description="Concert Hall, Plate, Room & Early Reflections studio reverb FX plugins.",
         recommended=True,
+    ),
+    AssetSpec(
+        key="surge_xt",
+        name=f"Surge XT {_SURGE_VERSION} Hybrid Synthesizer & FX (VST3 + CLAP)",
+        category="plugin",
+        size_mb=47 if sys.platform == "win32" else 93,
+        license_name="GPLv3",
+        description="Open-source hybrid wavetable synthesizer & stereo FX suite for tracks or global override.",
+        recommended=False,
     ),
     AssetSpec(
         key="lilypond",
@@ -204,33 +250,44 @@ def _any_file_matching(dirs: List[str], predicate: Callable[[str], bool]) -> boo
     return False
 
 
+def _plugin_search_dirs() -> List[str]:
+    return [
+        os.path.join(PROJECT_ROOT, "plugins", "clap"),
+        os.path.join(PROJECT_ROOT, "plugins", "vst3"),
+        os.path.join(user_plugins_dir(), "clap"),
+        os.path.join(user_plugins_dir(), "vst3"),
+        os.path.expanduser("~/.clap"),
+        os.path.expanduser("~/.vst3"),
+    ]
+
+
 def is_asset_installed(key: str) -> bool:
     """Return True if the specified asset key is present locally or in user downloads."""
+    sf_dirs = [os.path.join(PROJECT_ROOT, "soundfonts"), user_soundfonts_dir()]
+    if key == "ydp_grand":
+        return _any_file_matching(sf_dirs, lambda n: "ydp" in n and n.endswith((".sf2", ".sf3")))
+    if key == "salamander_grand":
+        return _any_file_matching(sf_dirs, lambda n: "salamander" in n and n.endswith((".sf2", ".sf3")))
     if key == "musescore_sf3":
-        return _any_file_matching(
-            [os.path.join(PROJECT_ROOT, "soundfonts"), user_soundfonts_dir()],
-            lambda n: n == "musescore_general.sf3",
-        )
+        return _any_file_matching(sf_dirs, lambda n: n == "musescore_general.sf3")
     if key == "generaluser_gs":
-        return _any_file_matching(
-            [os.path.join(PROJECT_ROOT, "soundfonts"), user_soundfonts_dir()],
-            lambda n: n == "generaluser-gs.sf2",
-        )
+        return _any_file_matching(sf_dirs, lambda n: n == "generaluser-gs.sf2")
+    if key == "fluidr3_gm":
+        return _any_file_matching(sf_dirs, lambda n: "fluidr3" in n and n.endswith((".sf2", ".sf3")))
     if key == "musescore_sf2":
-        return _any_file_matching(
-            [os.path.join(PROJECT_ROOT, "soundfonts"), user_soundfonts_dir()],
-            lambda n: n in ("musescore_general.sf2", "musescore_general_hq.sf2"),
-        )
+        return _any_file_matching(sf_dirs, lambda n: n in ("musescore_general.sf2", "musescore_general_hq.sf2"))
+    if key == "sonatina_orchestra":
+        return _any_file_matching(sf_dirs, lambda n: "sonatina" in n and n.endswith((".sf2", ".sf3")))
     if key == "dragonfly_reverb":
-        dirs = [
-            os.path.join(PROJECT_ROOT, "plugins", "clap"),
-            os.path.join(PROJECT_ROOT, "plugins", "vst3"),
-            os.path.join(user_plugins_dir(), "clap"),
-            os.path.join(user_plugins_dir(), "vst3"),
-            os.path.expanduser("~/.clap"),
-            os.path.expanduser("~/.vst3"),
-        ]
-        return _any_file_matching(dirs, lambda n: "dragonfly" in n and (n.endswith(".clap") or n.endswith(".vst3")))
+        return _any_file_matching(
+            _plugin_search_dirs(),
+            lambda n: "dragonfly" in n and (n.endswith(".clap") or n.endswith(".vst3")),
+        )
+    if key == "surge_xt":
+        return _any_file_matching(
+            _plugin_search_dirs(),
+            lambda n: "surge" in n and (n.endswith(".clap") or n.endswith(".vst3")),
+        )
     if key == "lilypond":
         return resolve_lilypond_bin() is not None
     if key == "ai_runtime":
@@ -269,8 +326,13 @@ def _safe_extract_archive(archive_path: str, dest_dir: str) -> None:
                 if target != real_dest and not target.startswith(real_dest + os.sep):
                     raise ValueError(f"Path traversal in zip rejected: {info.filename}")
             zf.extractall(real_dest)
-    elif low.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz")):
-        mode = "r:xz" if low.endswith((".tar.xz", ".txz")) else "r:gz"
+    elif low.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2")):
+        if low.endswith((".tar.xz", ".txz")):
+            mode = "r:xz"
+        elif low.endswith((".tar.bz2", ".tbz2")):
+            mode = "r:bz2"
+        else:
+            mode = "r:gz"
         with tarfile.open(archive_path, mode) as tf:
             members = tf.getmembers()
             for m in members:
@@ -353,22 +415,57 @@ def _has_nvidia_gpu() -> bool:
         return False
 
 
-def _install_dragonfly(
+def _install_soundfont_archive(
+    url: str,
+    ext: str,
+    label: str,
     progress_cb: Optional[Callable[[float, str], None]],
     cancel_event: Optional[threading.Event],
+    min_bytes: int = 5_000_000,
+) -> str:
+    with tempfile.TemporaryDirectory() as tmpd:
+        arc = os.path.join(tmpd, f"soundfont{ext}")
+        _download_file(url, arc, label, progress_cb, cancel_event, min_bytes=min_bytes)
+        if progress_cb:
+            progress_cb(0.92, f"Extracting {label} SoundFont...")
+        stage = os.path.join(tmpd, "stage")
+        _safe_extract_archive(arc, stage)
+
+        dst_dir = user_soundfonts_dir()
+        os.makedirs(dst_dir, exist_ok=True)
+        installed = 0
+        for root, _dirs, files in os.walk(stage):
+            for fname in files:
+                if fname.lower().endswith((".sf2", ".sf3")):
+                    src = os.path.join(root, fname)
+                    if os.path.isfile(src) and os.path.getsize(src) > 1_000_000:
+                        shutil.copy2(src, os.path.join(dst_dir, fname))
+                        installed += 1
+        if installed == 0:
+            raise RuntimeError(f"No .sf2/.sf3 SoundFont found inside {label} archive")
+    return dst_dir
+
+
+def _install_plugin_archive(
+    win_url: str,
+    win_ext: str,
+    linux_url: str,
+    linux_ext: str,
+    label: str,
+    progress_cb: Optional[Callable[[float, str], None]],
+    cancel_event: Optional[threading.Event],
+    min_bytes: int = 500_000,
 ) -> str:
     if sys.platform == "win32":
-        url = f"https://github.com/michaelwillis/dragonfly-reverb/releases/download/{_DRAGONFLY_VERSION}/dragonfly-reverb-{_DRAGONFLY_VERSION}-win64.zip"
-        ext = ".zip"
+        url, ext = win_url, win_ext
     else:
-        url = f"https://github.com/michaelwillis/dragonfly-reverb/releases/download/{_DRAGONFLY_VERSION}/dragonfly-reverb-{_DRAGONFLY_VERSION}-linux-x86_64.tar.xz"
-        ext = ".tar.xz"
+        url, ext = linux_url, linux_ext
 
     with tempfile.TemporaryDirectory() as tmpd:
-        arc = os.path.join(tmpd, f"dragonfly{ext}")
-        _download_file(url, arc, "Dragonfly Reverb", progress_cb, cancel_event, min_bytes=500_000)
+        arc = os.path.join(tmpd, f"plugins{ext}")
+        _download_file(url, arc, label, progress_cb, cancel_event, min_bytes=min_bytes)
         if progress_cb:
-            progress_cb(0.92, "Extracting VST3 & CLAP plugins...")
+            progress_cb(0.92, f"Extracting {label} VST3 & CLAP plugins...")
         stage = os.path.join(tmpd, "stage")
         _safe_extract_archive(arc, stage)
 
@@ -399,7 +496,7 @@ def _install_dragonfly(
                     installed += 1
 
         if installed == 0:
-            raise RuntimeError("No .vst3 or .clap binaries found inside Dragonfly Reverb archive")
+            raise RuntimeError(f"No .vst3 or .clap binaries found inside {label} archive")
     return user_plugins_dir()
 
 
@@ -559,6 +656,24 @@ def install_asset(
     if progress_cb:
         progress_cb(0.02, f"Starting {spec.name}...")
 
+    if key == "ydp_grand":
+        return _install_soundfont_archive(
+            "https://freepats.zenvoid.org/Piano/YDP-GrandPiano/YDP-GrandPiano-SF2-20160804.tar.bz2",
+            ".tar.bz2",
+            spec.name,
+            progress_cb,
+            cancel_event,
+            min_bytes=10_000_000,
+        )
+    if key == "salamander_grand":
+        return _install_soundfont_archive(
+            "https://freepats.zenvoid.org/Piano/SalamanderGrandPiano/SalamanderGrandPiano-SF2-V3+20200602.tar.xz",
+            ".tar.xz",
+            spec.name,
+            progress_cb,
+            cancel_event,
+            min_bytes=100_000_000,
+        )
     if key == "musescore_sf3":
         return _download_file(
             "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf3",
@@ -577,6 +692,15 @@ def install_asset(
             cancel_event,
             min_bytes=10_000_000,
         )
+    if key == "fluidr3_gm":
+        return _install_soundfont_archive(
+            "https://ftp.osuosl.org/pub/musescore/soundfont/fluid-soundfont.zip",
+            ".zip",
+            spec.name,
+            progress_cb,
+            cancel_event,
+            min_bytes=50_000_000,
+        )
     if key == "musescore_sf2":
         return _download_file(
             "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
@@ -586,8 +710,37 @@ def install_asset(
             cancel_event,
             min_bytes=50_000_000,
         )
+    if key == "sonatina_orchestra":
+        return _install_soundfont_archive(
+            "https://ftp.osuosl.org/pub/musescore/soundfont/Sonatina_Symphonic_Orchestra_SF2.zip",
+            ".zip",
+            spec.name,
+            progress_cb,
+            cancel_event,
+            min_bytes=100_000_000,
+        )
     if key == "dragonfly_reverb":
-        return _install_dragonfly(progress_cb, cancel_event)
+        return _install_plugin_archive(
+            f"https://github.com/michaelwillis/dragonfly-reverb/releases/download/{_DRAGONFLY_VERSION}/dragonfly-reverb-{_DRAGONFLY_VERSION}-win64.zip",
+            ".zip",
+            f"https://github.com/michaelwillis/dragonfly-reverb/releases/download/{_DRAGONFLY_VERSION}/dragonfly-reverb-{_DRAGONFLY_VERSION}-linux-x86_64.tar.xz",
+            ".tar.xz",
+            "Dragonfly Reverb",
+            progress_cb,
+            cancel_event,
+            min_bytes=500_000,
+        )
+    if key == "surge_xt":
+        return _install_plugin_archive(
+            f"https://github.com/surge-synthesizer/releases-xt/releases/download/{_SURGE_VERSION}/surge-xt-win64-{_SURGE_VERSION}-pluginsonly.zip",
+            ".zip",
+            f"https://github.com/surge-synthesizer/releases-xt/releases/download/{_SURGE_VERSION}/surge-xt-linux-{_SURGE_VERSION}-pluginsonly.tar.gz",
+            ".tar.gz",
+            "Surge XT",
+            progress_cb,
+            cancel_event,
+            min_bytes=10_000_000,
+        )
     if key == "lilypond":
         return _install_lilypond(progress_cb, cancel_event)
     if key == "ai_runtime":

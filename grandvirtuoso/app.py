@@ -1688,7 +1688,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         banner.add_css_class("gv-track-card")
         banner_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         banner_txt.set_hexpand(True)
-        b_title = Gtk.Label(label="1-Click Starter Pack (SoundFonts + Dragonfly Reverb + Sheet PDF)")
+        b_title = Gtk.Label(label="1-Click Starter Pack (Concert Piano + GM SoundFonts + Dragonfly Reverb + Sheet PDF)")
         b_title.add_css_class("gv-song-title")
         b_title.set_halign(Gtk.Align.START)
         b_sub = Gtk.Label(
@@ -1741,7 +1741,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         outer.append(footer)
 
         cat_titles = [
-            ("soundfont", "SOUNDFONTS (PIANO & GENERAL MIDI INSTRUMENTS)"),
+            ("piano_soundfont", "CONCERT PIANO SOUNDFONTS (SOLO GRAND PIANOS)"),
+            ("soundfont", "ORCHESTRA & GENERAL MIDI SOUNDFONTS"),
             ("plugin", "VST3 & CLAP AUDIO PLUGINS"),
             ("sheet", "SHEET MUSIC PDF ENGRAVER"),
             ("ai_runtime", "AI AUDIO → MIDI ENGINE (MP3 TO MIDI)"),
