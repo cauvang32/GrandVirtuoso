@@ -36,10 +36,94 @@ class StemTranscription:
     is_drum: bool = False
 
 
+def stitch_stuttered_notes(
+    notes: List[NoteEvent],
+    program: int = 0,
+    is_drum: bool = False,
+) -> List[NoteEvent]:
+    """Merge fragmented stutter re-triggers of the same pitch into clean sustained notes."""
+    if not notes or is_drum:
+        return [NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in notes]
+
+    prog = int(program)
+    is_sustained = (16 <= prog <= 23) or (40 <= prog <= 79) or (88 <= prog <= 95)
+    is_lead_egtr = (28 <= prog <= 31) or (80 <= prog <= 87)
+    is_bass = 32 <= prog <= 39
+    is_pad_string_family = (16 <= prog <= 23) or (48 <= prog <= 55) or (88 <= prog <= 95)
+
+    ordered = sorted(
+        (NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in notes),
+        key=lambda n: (n.start, n.pitch),
+    )
+
+    last_by_pitch: Dict[int, NoteEvent] = {}
+    stitched: List[NoteEvent] = []
+
+    for cur in ordered:
+        prev = last_by_pitch.get(cur.pitch)
+        if prev is None:
+            stitched.append(cur)
+            last_by_pitch[cur.pitch] = cur
+            continue
+
+        gap = cur.start - prev.end
+        prev_dur = prev.end - prev.start
+        cur_dur = cur.end - cur.start
+        should_merge = False
+
+        if is_sustained:
+            eff_gap = 0.095 if (prev_dur <= 0.11 or cur_dur <= 0.11) else 0.085
+            if gap <= eff_gap:
+                is_marcato = (prev_dur >= 0.18) and ((cur.velocity - prev.velocity) >= 28) and (gap >= 0.030)
+                if not is_marcato:
+                    should_merge = True
+        elif is_lead_egtr:
+            eff_gap = 0.075 if (prev_dur <= 0.10 or cur_dur <= 0.10) else 0.055
+            if gap <= eff_gap:
+                is_reaccent = (prev_dur >= 0.16) and ((cur.velocity - prev.velocity) >= 24) and (gap >= 0.025)
+                if not is_reaccent:
+                    should_merge = True
+        elif is_bass:
+            eff_gap = 0.070 if (prev_dur <= 0.10 or cur_dur <= 0.10) else 0.050
+            if gap <= eff_gap:
+                is_reaccent = (prev_dur >= 0.16) and ((cur.velocity - prev.velocity) >= 20) and (gap >= 0.025)
+                if not is_reaccent:
+                    should_merge = True
+        else:
+            # Piano / Electric Piano / Acoustic Guitar / Chromatic Percussion: preserve rapid repetitions
+            if gap <= 0.022 and (prev_dur <= 0.045 or (cur_dur <= 0.09 and cur.velocity <= prev.velocity - 8)):
+                should_merge = True
+
+        if should_merge:
+            prev.end = min(prev.start + 8.0, max(prev.end, cur.end))
+            prev.velocity = max(prev.velocity, cur.velocity)
+        else:
+            stitched.append(cur)
+            last_by_pitch[cur.pitch] = cur
+
+    if is_pad_string_family:
+        stitched = [n for n in stitched if (n.end - n.start) >= 0.055 or n.velocity >= 85]
+
+    if is_bass and stitched:
+        stitched.sort(key=lambda n: (n.start, n.pitch))
+        for i, n in enumerate(stitched):
+            if (n.end - n.start) < 0.14:
+                if i + 1 < len(stitched):
+                    next_start = stitched[i + 1].start
+                    if next_start - n.end >= 0.04:
+                        n.end = max(n.end, min(n.start + 0.24, next_start - 0.015))
+                else:
+                    n.end = max(n.end, n.start + 0.22)
+
+    stitched.sort(key=lambda n: (n.start, n.pitch))
+    return stitched
+
+
 def clean_notes(
     notes: List[NoteEvent],
     clean_level: str = "balanced",
     is_drum: bool = False,
+    program: int = 0,
 ) -> List[NoteEvent]:
     """Filter ghost artifacts, harmonic overtone bleed, micro-glitches, and overlaps."""
     if not notes:
@@ -99,6 +183,8 @@ def clean_notes(
 
     if clean_level == "off":
         return valid
+
+    valid = stitch_stuttered_notes(valid, program=program, is_drum=False)
 
     min_dur = 0.032 if clean_level == "balanced" else 0.045
     min_vel = 16 if clean_level == "balanced" else 24
@@ -417,15 +503,17 @@ def write_midi_file(
         mel_idx += 1
         if st.is_piano and split_hands:
             rh, lh = split_piano_hands(st.notes)
+            rh_name = "Piano Right Hand" if st.program <= 1 else f"{st.name} (RH)"
+            lh_name = "Piano Left Hand" if st.program <= 1 else f"{st.name} (LH)"
             if rh:
                 mid.tracks.append(
-                    _build_track("Piano Right Hand", ch, st.program, rh, st.pedals, tempo_us, ticks_per_beat)
+                    _build_track(rh_name, ch, st.program, rh, st.pedals, tempo_us, ticks_per_beat)
                 )
             if lh:
                 # Avoid duplicate pedals if RH already holds them; keep CC64 on LH only if RH was empty
                 lh_pedals = [] if rh else st.pedals
                 mid.tracks.append(
-                    _build_track("Piano Left Hand", ch, st.program, lh, lh_pedals, tempo_us, ticks_per_beat)
+                    _build_track(lh_name, ch, st.program, lh, lh_pedals, tempo_us, ticks_per_beat)
                 )
         else:
             mid.tracks.append(

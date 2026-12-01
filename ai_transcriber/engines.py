@@ -12,6 +12,7 @@ from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 from .instruments import (
     TARGET_BY_KEY,
     arrange_melody_to_target,
+    consolidate_scattered_tracks,
     parse_instrument_selection,
     program_to_instrument_key,
     refine_electronic_timbre,
@@ -21,6 +22,7 @@ from .postprocess import (
     PedalEvent,
     StemTranscription,
     reconstruct_velocities_from_audio,
+    stitch_stuttered_notes,
 )
 from .separator import rms_dbfs, separate_stems_htdemucs_6s, separate_stems_htdemucs_ft
 
@@ -339,6 +341,163 @@ def _extract_mono_pitch(
     return notes
 
 
+def _extract_sub_bass_notes(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent]:
+    """Onset-aware monophonic low-register tracker (24..60 MIDI) for pure EDM/synth sub-bass & bass stems."""
+    if audio_stereo.size == 0 or sr <= 0 or rms_dbfs(audio_stereo) <= -44.0:
+        return []
+
+    import librosa
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+
+    work_sr = 22050
+    if sr != work_sr:
+        mono_22k = librosa.resample(mono, orig_sr=sr, target_sr=work_sr).astype(np.float32)
+    else:
+        mono_22k = np.ascontiguousarray(mono, dtype=np.float32)
+
+    if mono_22k.size < 2048:
+        return []
+
+    peak = float(np.max(np.abs(mono_22k)))
+    if peak <= 0.004:
+        return []
+    mono_22k = mono_22k * np.float32(min(10.0, 0.70 / peak))
+
+    hop = 256
+    f0, voiced_flag, _ = librosa.pyin(
+        mono_22k,
+        fmin=float(librosa.midi_to_hz(24)),
+        fmax=float(librosa.midi_to_hz(60)),
+        sr=work_sr,
+        frame_length=2048,
+        hop_length=hop,
+    )
+    rms = librosa.feature.rms(y=mono_22k, frame_length=2048, hop_length=hop)[0]
+    n_frames = min(len(f0), len(voiced_flag), len(rms))
+    if n_frames == 0:
+        return []
+
+    rms_thresh = max(0.015, 0.14 * float(np.percentile(rms[:n_frames], 92)))
+    times = librosa.frames_to_time(np.arange(n_frames), sr=work_sr, hop_length=hop)
+
+    try:
+        onset_arr = librosa.onset.onset_detect(
+            y=mono_22k,
+            sr=work_sr,
+            hop_length=hop,
+            backtrack=True,
+            delta=0.14,
+            wait=6,
+        )
+        onset_frames = set(int(x) for x in onset_arr.tolist())
+    except Exception:
+        onset_frames = set()
+
+    # Quantize voiced frames & apply 5-frame median filter over contiguous voiced runs
+    raw_pitches: List[Optional[int]] = [None] * n_frames
+    for i in range(n_frames):
+        freq = f0[i]
+        voiced = bool(voiced_flag[i])
+        r = float(rms[i])
+        if voiced and np.isfinite(freq) and freq > 0.0 and r >= rms_thresh:
+            p = int(round(librosa.hz_to_midi(freq)))
+            if 24 <= p <= 60:
+                raw_pitches[i] = p
+
+    smoothed_pitches: List[Optional[int]] = list(raw_pitches)
+    run_start: Optional[int] = None
+    for i in range(n_frames + 1):
+        active = i < n_frames and raw_pitches[i] is not None
+        if active and run_start is None:
+            run_start = i
+        elif not active and run_start is not None:
+            for k in range(run_start, i):
+                w0 = max(run_start, k - 2)
+                w1 = min(i, k + 3)
+                win_vals = sorted(raw_pitches[j] for j in range(w0, w1) if raw_pitches[j] is not None)
+                if win_vals:
+                    smoothed_pitches[k] = win_vals[len(win_vals) // 2]
+            run_start = None
+
+    notes: List[NoteEvent] = []
+    cur_pitch: Optional[int] = None
+    cur_start = 0.0
+    cur_rms: List[float] = []
+
+    for i in range(n_frames):
+        p = smoothed_pitches[i]
+        t = float(times[i])
+        r = float(rms[i])
+        if p is not None:
+            if cur_pitch is None:
+                cur_pitch = p
+                cur_start = t
+                cur_rms = [r]
+            elif p == cur_pitch and not (i in onset_frames and (t - cur_start) >= 0.09):
+                cur_rms.append(r)
+            else:
+                if t - cur_start >= 0.08:
+                    vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+                    notes.append(NoteEvent(cur_start, max(cur_start + 0.08, t - 0.008), cur_pitch, vel))
+                cur_pitch = p
+                cur_start = t
+                cur_rms = [r]
+        elif cur_pitch is not None:
+            if t - cur_start >= 0.08:
+                vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+                notes.append(NoteEvent(cur_start, t, cur_pitch, vel))
+            cur_pitch = None
+            cur_rms = []
+
+    if cur_pitch is not None:
+        end_t = float(times[-1]) + float(hop) / float(work_sr)
+        if end_t - cur_start >= 0.08:
+            vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+            notes.append(NoteEvent(cur_start, end_t, cur_pitch, vel))
+
+    notes = stitch_stuttered_notes(notes, program=33, is_drum=False)
+    mono_out: List[NoteEvent] = []
+    for bn in sorted(notes, key=lambda n: n.start):
+        if mono_out and bn.start < mono_out[-1].end:
+            mono_out[-1].end = max(mono_out[-1].start + 0.03, bn.start - 0.008)
+        mono_out.append(bn)
+    return mono_out
+
+
+def _fuse_bass_notes(ymt_notes: List[NoteEvent], pyin_notes: List[NoteEvent]) -> List[NoteEvent]:
+    """Keep YourMT3+ plucked bass attacks while filling uncovered low sub-bass sections from pyin."""
+    fused = [NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in ymt_notes]
+    for pn in pyin_notes:
+        overlaps = [
+            yn for yn in ymt_notes
+            if not (yn.end < pn.start - 0.10 or yn.start > pn.end + 0.10)
+        ]
+        if not overlaps:
+            fused.append(NoteEvent(pn.start, pn.end, pn.pitch, pn.velocity))
+            continue
+
+        overlaps.sort(key=lambda yn: yn.start)
+        prefix_end = overlaps[0].start - 0.05
+        if prefix_end - pn.start >= 0.16:
+            fused.append(NoteEvent(pn.start, prefix_end, pn.pitch, pn.velocity))
+        suffix_start = max(yn.end for yn in overlaps) + 0.05
+        if pn.end - suffix_start >= 0.16:
+            fused.append(NoteEvent(suffix_start, pn.end, pn.pitch, pn.velocity))
+
+    fused = stitch_stuttered_notes(fused, program=33, is_drum=False)
+    mono_bass: List[NoteEvent] = []
+    for bn in sorted(fused, key=lambda x: x.start):
+        if mono_bass and bn.start < mono_bass[-1].end:
+            mono_bass[-1].end = max(mono_bass[-1].start + 0.03, bn.start - 0.008)
+        mono_bass.append(bn)
+    return mono_bass
+
+
 def _extract_poly_spectral_fallback(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent]:
     """Polyphonic onset+CQT fallback for sustained orchestral strings/pads lacking hammer transients."""
     import librosa
@@ -519,7 +678,7 @@ def _parse_yourmt3_mido(midi_file) -> List[StemTranscription]:
                 channel=9 if is_drum else 0,
                 notes=notes,
                 pedals=[],
-                is_piano=(not is_drum and prog <= 5),
+                is_piano=(not is_drum and prog <= 1),
                 is_drum=is_drum,
             )
         )
@@ -656,7 +815,7 @@ def transcribe_yourmt3_multi(
     if progress_cb:
         progress_cb(0.84, "Parsing tracks & reconstructing acoustic velocities from audio...")
     reconstruct_velocities_from_audio(stems, audio_stereo, sr)
-    return stems
+    return consolidate_scattered_tracks(stems, max_melodic_tracks=8)
 
 
 def _merge_stems_by_program(stems: List[StemTranscription]) -> List[StemTranscription]:
@@ -672,7 +831,7 @@ def _merge_stems_by_program(stems: List[StemTranscription]) -> List[StemTranscri
                 channel=9 if st.is_drum else 0,
                 notes=list(st.notes),
                 pedals=list(st.pedals),
-                is_piano=(not st.is_drum and st.program <= 5),
+                is_piano=(not st.is_drum and st.program <= 1),
                 is_drum=st.is_drum,
             )
         else:
@@ -747,10 +906,10 @@ def transcribe_ultra_multi(
                     reconstruct_velocities_from_audio([ds], d_aud, d_sr)
                     collected.append(ds)
 
-        # 2. Bass stem (electric & synth bass)
+        # 2. Bass stem (hybrid YourMT3+ plucked bass + onset-aware low sub-bass tracker)
         if need_bass and "bass" in stems_ft:
             b_aud, b_sr = stems_ft["bass"]
-            if rms_dbfs(b_aud) > -42.0:
+            if rms_dbfs(b_aud) > -44.0:
                 if progress_cb:
                     progress_cb(0.56, f"Transcribing isolated Bass / Synth Bass on {dev_lbl}...")
                 stem_aud_map["bass"] = (b_aud, b_sr)
@@ -759,11 +918,8 @@ def transcribe_ultra_multi(
                     [n for s in b_stems if not s.is_drum for n in s.notes if 24 <= n.pitch <= 64],
                     key=lambda x: x.start,
                 )
-                mono_bass: List[NoteEvent] = []
-                for bn in raw_bass:
-                    if mono_bass and bn.start < mono_bass[-1].end:
-                        mono_bass[-1].end = max(mono_bass[-1].start + 0.03, bn.start - 0.008)
-                    mono_bass.append(bn)
+                sub_bass = _extract_sub_bass_notes(b_aud, b_sr)
+                mono_bass = _fuse_bass_notes(raw_bass, sub_bass)
                 if mono_bass:
                     got_bass_notes = True
                     bs = StemTranscription(
@@ -794,10 +950,13 @@ def transcribe_ultra_multi(
                     reconstruct_velocities_from_audio(kept_other, o_aud, o_sr)
                     collected.extend(kept_other)
 
-        # 4. Vocals / Lead melody stem
+        # 4. Vocals / Lead melody stem (with bleed guard for instrumental tracks)
         if need_vocals and "vocals" in stems_ft:
             v_aud, v_sr = stems_ft["vocals"]
-            if rms_dbfs(v_aud) > -38.0:
+            mix_db = rms_dbfs(audio_stereo)
+            voc_db = rms_dbfs(v_aud)
+            explicit_vocal_target = (target_set is not None) and ("vocals" in target_set)
+            if voc_db > -36.0 and (voc_db > (mix_db - 18.0) or explicit_vocal_target):
                 if progress_cb:
                     progress_cb(0.80, f"Transcribing isolated Vocals / Lead on {dev_lbl}...")
                 v_stems = _infer_yourmt3_with_bundle(bundle, v_aud, v_sr, profile)
@@ -807,11 +966,12 @@ def transcribe_ultra_multi(
                         continue
                     if s.program in (52, 53, 54, 55, 100, 101):
                         v_notes.extend(s.notes)
-                if not v_notes:
-                    # Fallback to dominant melodic line from vocals stem
+                if len(v_notes) < 10 and explicit_vocal_target:
                     v_notes = [
                         n for s in v_stems if not s.is_drum for n in s.notes if 43 <= n.pitch <= 91
                     ]
+                elif len(v_notes) < 10:
+                    v_notes = []
                 if v_notes:
                     vs = StemTranscription(
                         name="Lead Vocals", program=53, channel=0, notes=v_notes, is_drum=False
@@ -833,7 +993,7 @@ def transcribe_ultra_multi(
         merged = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
 
     if target_set is None:
-        return merged
+        return consolidate_scattered_tracks(merged, max_melodic_tracks=8)
 
     matched = [s for s in merged if program_to_instrument_key(s.program, s.is_drum) in target_set]
     if arrange_to_target and targets is not None:

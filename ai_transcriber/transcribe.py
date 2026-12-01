@@ -122,7 +122,7 @@ def run_transcription(
 
     _emit(json_progress, 0.92, "Cleaning overtones, splitting hands & writing MIDI...")
     for st in stems:
-        st.notes = clean_notes(st.notes, clean_level=clean_level, is_drum=st.is_drum)
+        st.notes = clean_notes(st.notes, clean_level=clean_level, is_drum=st.is_drum, program=st.program)
 
     total_notes = write_midi_file(output_midi, stems, bpm=bpm, split_hands=split_hands)
     elapsed = time.perf_counter() - t0

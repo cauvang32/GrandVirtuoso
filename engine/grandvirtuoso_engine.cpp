@@ -227,7 +227,7 @@ struct SynthSession {
             }
             return;
         }
-        bool use_piano = (piano_sfont_id > 0) && (force_piano || !has_prog || (prog >= 0 && prog <= 5));
+        bool use_piano = (piano_sfont_id > 0) && (force_piano || !has_prog || (prog >= 0 && prog <= 1));
         if (use_piano) {
             abi->fluid_synth_program_select(synth, ch, piano_sfont_id, 0, 0);
         } else if (gm_sfont_id > 0) {

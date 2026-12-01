@@ -301,3 +301,226 @@ def arrange_melody_to_target(
         is_piano=(spec.key == "piano"),
         is_drum=spec.is_drum,
     )
+
+
+def _merge_notes_dedup(base: List[NoteEvent], extra: List[NoteEvent], tol_sec: float = 0.030) -> List[NoteEvent]:
+    """Combine note lists and deduplicate same-pitch re-triggers within tol_sec."""
+    combined = sorted(
+        (NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in (base + extra)),
+        key=lambda n: (n.start, n.pitch),
+    )
+    out: List[NoteEvent] = []
+    last_by_pitch: Dict[int, int] = {}
+    for n in combined:
+        pi = last_by_pitch.get(n.pitch)
+        if pi is not None:
+            prev = out[pi]
+            if (n.start - prev.start) < tol_sec:
+                prev.end = max(prev.end, n.end)
+                prev.velocity = max(prev.velocity, n.velocity)
+                continue
+        last_by_pitch[n.pitch] = len(out)
+        out.append(n)
+    return out
+
+
+_SCATTER_AFFINITY: Dict[str, Tuple[str, ...]] = {
+    "piano": ("piano", "electric_piano", "synth_pad", "strings"),
+    "electric_piano": ("piano", "electric_piano", "synth_pad", "strings"),
+    "acoustic_guitar": ("electric_guitar", "acoustic_guitar", "piano", "synth_lead"),
+    "electric_guitar": ("electric_guitar", "acoustic_guitar", "piano", "synth_lead"),
+    "synth_pad": ("strings", "synth_pad", "piano", "electric_piano"),
+    "strings": ("strings", "synth_pad", "piano", "electric_piano"),
+    "brass": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
+    "winds": ("synth_lead", "strings", "winds", "electric_guitar", "piano"),
+    "synth_lead": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
+    "vocals": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
+}
+
+
+def _find_best_parent_stem(
+    src: StemTranscription,
+    candidates: List[StemTranscription],
+) -> Optional[StemTranscription]:
+    """Find best parent stem in candidates using musical-role affinity (avoiding bass unless bass)."""
+    if not candidates:
+        return None
+    src_key = program_to_instrument_key(src.program, False)
+    if src_key == "bass":
+        for c in candidates:
+            if program_to_instrument_key(c.program, False) == "bass":
+                return c
+        return max(candidates, key=lambda s: len(s.notes))
+
+    by_key: Dict[str, List[StemTranscription]] = {}
+    for c in candidates:
+        ck = program_to_instrument_key(c.program, False)
+        by_key.setdefault(ck, []).append(c)
+
+    for target_key in _SCATTER_AFFINITY.get(src_key, ()):
+        group = by_key.get(target_key)
+        if group:
+            return max(group, key=lambda s: len(s.notes))
+
+    non_bass = [c for c in candidates if program_to_instrument_key(c.program, False) != "bass"]
+    pool = non_bass if non_bass else candidates
+    return max(pool, key=lambda s: len(s.notes))
+
+
+def consolidate_scattered_tracks(
+    stems: List[StemTranscription],
+    max_melodic_tracks: int = 8,
+) -> List[StemTranscription]:
+    """Polish harsh GM timbres and consolidate tiny scattered tracks into cohesive parent stems."""
+    if not stems:
+        return []
+
+    drum_stems: List[StemTranscription] = []
+    raw_mel: List[StemTranscription] = []
+    for st in stems:
+        if not st.notes:
+            continue
+        if st.is_drum:
+            drum_stems.append(
+                StemTranscription(
+                    name=st.name or "Drum Kit",
+                    program=0,
+                    channel=9,
+                    notes=[NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in st.notes],
+                    pedals=[],
+                    is_piano=False,
+                    is_drum=True,
+                )
+            )
+            continue
+
+        prog = int(st.program)
+        name = st.name
+        # Pass 0: replace harsh 8-bit Square Lead (80) / noisy New Age Pad (88) on modern mixes
+        if prog == 80:
+            prog = 81
+            name = "Synth Lead"
+        elif prog == 88:
+            prog = 89
+            name = "Synth Pad"
+
+        raw_mel.append(
+            StemTranscription(
+                name=name,
+                program=prog,
+                channel=st.channel,
+                notes=[NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in st.notes],
+                pedals=list(st.pedals),
+                is_piano=(prog <= 1),
+                is_drum=False,
+            )
+        )
+
+    if not raw_mel:
+        return drum_stems
+
+    # Pass 1: merge exact same-program stems after Pass 0 remapping
+    by_prog: Dict[int, StemTranscription] = {}
+    for st in raw_mel:
+        if st.program not in by_prog:
+            by_prog[st.program] = st
+        else:
+            tgt = by_prog[st.program]
+            tgt.notes = _merge_notes_dedup(tgt.notes, st.notes)
+            tgt.pedals.extend(st.pedals)
+    mel_stems = list(by_prog.values())
+
+    # Pass 2: intra-family scatter merge
+    total_mel = sum(len(s.notes) for s in mel_stems)
+    if total_mel > 0:
+        fam_groups: Dict[str, List[StemTranscription]] = {}
+        for st in mel_stems:
+            fk = program_to_instrument_key(st.program, False)
+            fam_groups.setdefault(fk, []).append(st)
+
+        kept_pass2: List[StemTranscription] = []
+        for group in fam_groups.values():
+            if len(group) == 1:
+                kept_pass2.append(group[0])
+                continue
+            group.sort(key=lambda s: len(s.notes), reverse=True)
+            primary = group[0]
+            for sec in group[1:]:
+                if len(sec.notes) < 60 or (len(sec.notes) / float(total_mel)) < 0.10:
+                    primary.notes = _merge_notes_dedup(primary.notes, sec.notes)
+                    primary.pedals.extend(sec.pedals)
+                else:
+                    kept_pass2.append(sec)
+            kept_pass2.append(primary)
+        mel_stems = kept_pass2
+
+    # Pass 3: cross-family micro-scatter consolidation (protect primary bass & piano)
+    total_mel = sum(len(s.notes) for s in mel_stems)
+    if total_mel > 0 and len(mel_stems) > 1:
+        largest_bass = max(
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "bass"),
+            key=lambda s: len(s.notes),
+            default=None,
+        )
+        largest_piano = max(
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "piano"),
+            key=lambda s: len(s.notes),
+            default=None,
+        )
+
+        majors: List[StemTranscription] = []
+        scatters: List[StemTranscription] = []
+        for st in mel_stems:
+            is_protected = (st is largest_bass) or (st is largest_piano)
+            frac = len(st.notes) / float(total_mel)
+            if not is_protected and len(st.notes) < 55 and frac < 0.045:
+                scatters.append(st)
+            else:
+                majors.append(st)
+
+        if majors:
+            for sc in scatters:
+                frac = len(sc.notes) / float(total_mel)
+                if len(sc.notes) < 18 and frac < 0.015:
+                    continue
+                parent = _find_best_parent_stem(sc, majors)
+                if parent is not None:
+                    parent.notes = _merge_notes_dedup(parent.notes, sc.notes)
+                    parent.pedals.extend(sc.pedals)
+            mel_stems = majors
+
+    # Pass 4: cap total melodic tracks cleanly at max_melodic_tracks
+    cap = max(1, int(max_melodic_tracks))
+    while len(mel_stems) > cap:
+        protected = set()
+        b_top = max(
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "bass"),
+            key=lambda s: len(s.notes),
+            default=None,
+        )
+        p_top = max(
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "piano"),
+            key=lambda s: len(s.notes),
+            default=None,
+        )
+        if b_top is not None:
+            protected.add(id(b_top))
+        if p_top is not None:
+            protected.add(id(p_top))
+
+        shrink_pool = [s for s in mel_stems if id(s) not in protected] or mel_stems
+        smallest = min(shrink_pool, key=lambda s: len(s.notes))
+        others = [s for s in mel_stems if s is not smallest]
+        parent = _find_best_parent_stem(smallest, others)
+        if parent is None:
+            break
+        parent.notes = _merge_notes_dedup(parent.notes, smallest.notes)
+        parent.pedals.extend(smallest.pedals)
+        mel_stems = others
+
+    for st in mel_stems:
+        st.notes.sort(key=lambda n: (n.start, n.pitch))
+
+    result = mel_stems + drum_stems
+    result.sort(key=lambda s: (1 if s.is_drum else 0, s.program))
+    return result

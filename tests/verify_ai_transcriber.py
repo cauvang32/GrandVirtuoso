@@ -46,8 +46,90 @@ def compute_onset_f1(ref_notes, est_notes, tol_sec: float = 0.055) -> Tuple[floa
     return prec, rec, f1
 
 
+def _verify_general_postprocess_unit() -> None:
+    """Verify general-purpose stutter stitching, track consolidation & pure sub-bass tracking."""
+    import numpy as np
+    from ai_transcriber.engines import _extract_sub_bass_notes
+    from ai_transcriber.instruments import consolidate_scattered_tracks
+    from ai_transcriber.postprocess import NoteEvent, StemTranscription, stitch_stuttered_notes
+
+    print("=== 0. General-Purpose Stutter-Stitcher, Anti-Scatter & Sub-Bass Unit Checks ===")
+    # 0a. Stutter-stitcher collapses 12x55ms rapid fragments separated by 8ms gaps on Synth Lead & Strings
+    stuttered_lead = [
+        NoteEvent(start=1.0 + i * 0.063, end=1.0 + i * 0.063 + 0.055, pitch=67, velocity=86)
+        for i in range(12)
+    ]
+    stitched_lead = stitch_stuttered_notes(stuttered_lead, program=81, is_drum=False)
+    assert len(stitched_lead) == 1, f"Expected 1 stitched Synth Lead note, got {len(stitched_lead)}"
+    assert (stitched_lead[0].end - stitched_lead[0].start) >= 0.70
+
+    stuttered_str = [
+        NoteEvent(start=2.0 + i * 0.065, end=2.0 + i * 0.065 + 0.055, pitch=60, velocity=74)
+        for i in range(10)
+    ]
+    stitched_str = stitch_stuttered_notes(stuttered_str, program=48, is_drum=False)
+    assert len(stitched_str) == 1, f"Expected 1 stitched Strings note, got {len(stitched_str)}"
+
+    # Deliberately spaced 150ms notes and drum hits must remain separate
+    spaced = [NoteEvent(0.0, 0.08, 67, 90), NoteEvent(0.23, 0.31, 67, 90)]
+    assert len(stitch_stuttered_notes(spaced, program=81, is_drum=False)) == 2
+    assert len(stitch_stuttered_notes(stuttered_lead, program=0, is_drum=True)) == 12
+
+    # 0b. Scatter consolidation merges tiny GM fragments into <= 8 melodic tracks + drums
+    def _mk_notes(count: int, p_base: int) -> List[NoteEvent]:
+        return [NoteEvent(0.2 * i, 0.2 * i + 0.15, p_base + (i % 4), 80) for i in range(count)]
+
+    frag_stems = [
+        StemTranscription("Grand Piano", 0, 0, _mk_notes(220, 60), is_piano=True),
+        StemTranscription("Synth Lead", 80, 1, _mk_notes(180, 72)),
+        StemTranscription("Strings & Ensemble", 48, 2, _mk_notes(160, 55)),
+        StemTranscription("Electric Guitar", 30, 3, _mk_notes(120, 52)),
+        StemTranscription("Electric Bass", 33, 4, _mk_notes(90, 36)),
+        StemTranscription("Celesta", 8, 5, _mk_notes(25, 76)),
+        StemTranscription("Drawbar Organ", 16, 6, _mk_notes(20, 64)),
+        StemTranscription("Alto Sax", 65, 7, _mk_notes(24, 67)),
+        StemTranscription("Trumpet", 56, 8, _mk_notes(22, 69)),
+        StemTranscription("Nylon Guitar", 24, 10, _mk_notes(22, 57)),
+        StemTranscription("Tiny Bleed", 11, 11, _mk_notes(6, 79)),
+        StemTranscription("Drum Kit", 0, 9, _mk_notes(150, 36), is_drum=True),
+    ]
+    consolidated = consolidate_scattered_tracks(frag_stems, max_melodic_tracks=8)
+    mel_cons = [s for s in consolidated if not s.is_drum]
+    drum_cons = [s for s in consolidated if s.is_drum]
+    assert len(drum_cons) == 1, "Drums must remain intact after scatter consolidation"
+    assert len(mel_cons) <= 8, f"Expected <= 8 melodic tracks after consolidation, got {len(mel_cons)}"
+    assert any(32 <= s.program <= 39 for s in mel_cons), "Primary Bass lost in consolidation"
+    assert any(s.program <= 1 for s in mel_cons), "Primary Piano lost in consolidation"
+    assert all(s.program != 80 for s in mel_cons), "Program 80 Square Lead should polish to 81 Sawtooth"
+
+    # 0c. Sub-bass tracker picks up pure low-frequency sine+triangle EDM bass (F1, G1, A1, E1) from 0.0s
+    sr = 44100
+    seg_s = 1.5
+    pitches_hz = [(29, 43.6535), (31, 48.9994), (33, 55.0), (28, 41.2034)]
+    parts = []
+    for _p, f_hz in pitches_hz:
+        t = np.arange(int(sr * seg_s), dtype=np.float32) / float(sr)
+        sig = 0.65 * np.sin(2.0 * np.pi * f_hz * t) + 0.18 * np.sin(4.0 * np.pi * f_hz * t)
+        # Gentle 15ms edge fade
+        fade = min(len(sig) // 4, int(0.015 * sr))
+        sig[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        sig[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        parts.append(sig)
+    mono_sub = np.concatenate(parts)
+    stereo_sub = np.stack([mono_sub, mono_sub], axis=1)
+    sub_notes = _extract_sub_bass_notes(stereo_sub, sr)
+    assert len(sub_notes) >= 4, f"Expected >= 4 sub-bass notes, got {len(sub_notes)}"
+    assert sub_notes[0].start < 0.35, f"Sub-bass missed early onset: start={sub_notes[0].start:.2f}s"
+    detected_pitches = {n.pitch for n in sub_notes}
+    for exp_p, _ in pitches_hz:
+        assert exp_p in detected_pitches, f"Expected sub-bass MIDI pitch {exp_p}, got {detected_pitches}"
+    print(f"  Unit checks OK: lead 12->1, tracks 11->{len(mel_cons)} mel + drums, sub-bass={len(sub_notes)} notes {sorted(detected_pitches)}")
+
+
 def main() -> int:
     from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile
+
+    _verify_general_postprocess_unit()
 
     hw = get_gpu_info()
     assert "auto_profile" in hw, "Missing auto_profile in get_gpu_info()"
