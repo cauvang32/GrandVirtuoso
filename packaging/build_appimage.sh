@@ -23,6 +23,8 @@ mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/lib" \
          "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+         "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+         "$APPDIR/usr/share/metainfo" \
          "$APP_SHARE/engine" \
          "$APP_SHARE/soundfonts" \
          "$APP_SHARE/plugins" \
@@ -83,12 +85,14 @@ EOF
 chmod +x "$APPDIR/AppRun"
 ln -sf "../../AppRun" "$APPDIR/usr/bin/grandvirtuoso"
 
-# Desktop entry & icon metadata
+# Desktop entry, PNG/SVG icons & AppStream metadata
 cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.desktop" "$APPDIR/io.grandvirtuoso.StudioPlayer.desktop"
 cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.desktop" "$APPDIR/usr/share/applications/io.grandvirtuoso.StudioPlayer.desktop"
-cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.svg" "$APPDIR/io.grandvirtuoso.StudioPlayer.svg"
-cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.svg" "$APPDIR/.DirIcon"
+cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.png" "$APPDIR/io.grandvirtuoso.StudioPlayer.png"
+cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.png" "$APPDIR/.DirIcon"
+cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/io.grandvirtuoso.StudioPlayer.png"
 cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/io.grandvirtuoso.StudioPlayer.svg"
+cp "$ROOT/assets/io.grandvirtuoso.StudioPlayer.appdata.xml" "$APPDIR/usr/share/metainfo/io.grandvirtuoso.StudioPlayer.appdata.xml"
 
 if [ "$APPDIR_ONLY" -eq 1 ]; then
     echo "AppDir prepared (--appdir-only): $APPDIR"

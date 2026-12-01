@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.grandvirtuoso.StudioPlayer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>GrandVirtuoso Studio</name>
+  <summary>Concert Piano, VST3/CLAP Studio, AI Audio-to-MIDI &amp; Sheet Music Player</summary>
+  <description>
+    <p>
+      GrandVirtuoso Studio is a cross-platform studio-grade MIDI and Piano workstation powered by
+      a native C++ FluidSynth engine, CLAP and VST3 plugin hosting, neural Audio-to-MIDI transcription,
+      and human-playable LilyPond sheet music PDF engraving.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.grandvirtuoso.StudioPlayer.desktop</launchable>
+  <url type="homepage">https://github.com/cauvang32/GrandVirtuoso</url>
+</component>
