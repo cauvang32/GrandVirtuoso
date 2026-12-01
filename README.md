@@ -1,45 +1,132 @@
 # GrandVirtuoso Studio
 
-An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively for Linux and Windows with a C++ DSP mastering engine, **VST3 / CLAP** plugin hosting, **GPU / Integrated GPU / CPU AI Audio-to-MIDI** transcription, and a **Human-Playable Sheet Music PDF Studio** engraved with LilyPond 2.24.4.
+An offline **Concert Piano & Multi-Instrument MIDI Workstation** built natively for **Windows 10/11** and **Linux** with a C++ FluidSynth & **VST3 / CLAP** audio engine, **1-click in-app Setup Manager** for free SoundFonts/plugins/AI tools, **Auto GPU / CPU AI Audio-to-MIDI** transcription, and a **Human-Playable Sheet Music PDF Studio** powered by LilyPond 2.24.4.
 
-## Key Capabilities
+---
 
-### 1. Studio Synthesis, VST3 / CLAP & 32-bit DSP Engine (`engine/`)
-- **Native 48 kHz C++ Engine**: `libfluidsynth.so.3` / `libfluidsynth-3.dll` (512 voices, 7th-order sinc interpolation) paired with an in-process **CLAP 1.2.10** & **VST3** instrument plugin host for multi-instrument arrangements.
+## Table of Contents
+1. [Quick Start — Windows 10 / 11 (Portable, No Terminal Needed)](#1-quick-start--windows-10--11-portable-no-terminal-needed)
+2. [Quick Start — Linux (AppImage)](#2-quick-start--linux-appimage)
+3. [Key Capabilities](#3-key-capabilities)
+4. [Using GrandVirtuoso Studio (GUI & CLI)](#4-using-grandvirtuoso-studio-gui--cli)
+5. [Where Files Are Stored (Windows vs Linux)](#5-where-files-are-stored-windows-vs-linux)
+6. [Building & Running From Source (Developers)](#6-building--running-from-source-developers)
+7. [Verification & Creating GitHub Releases](#7-verification--creating-github-releases)
+8. [Troubleshooting FAQ](#8-troubleshooting-faq)
+
+---
+
+## 1. Quick Start — Windows 10 / 11 (Portable, No Terminal Needed)
+
+Everything needed to open and play `.mid` / `.midi` files is pre-bundled inside `GrandVirtuoso-Windows-x64.zip` (Python runtime, GTK4 + Libadwaita, FluidSynth, WinMM low-latency audio, VST3/CLAP host, and the `MuseScore_General.sf3` General MIDI SoundFont).
+
+### Step 1: Download & Extract
+1. Go to the [**GitHub Releases**](https://github.com/cauvang32/GrandVirtuoso/releases) page and download **`GrandVirtuoso-Windows-x64.zip`**.
+2. Right-click `GrandVirtuoso-Windows-x64.zip` → **Extract All...** and extract it to a normal folder you own (for example `C:\Users\<You>\Desktop\GrandVirtuoso` or `D:\Apps\GrandVirtuoso`).
+   - Do **not** double-click files directly inside the `.zip` without extracting first.
+
+### Step 2: Launch GrandVirtuoso
+- Open the extracted `GrandVirtuoso-Windows-x64` folder:
+  - **Double-click `GrandVirtuoso.vbs`** to launch the desktop app cleanly with **no background command-prompt window**.
+  - Or double-click **`GrandVirtuoso.bat`** if you want a console window open to see diagnostic logs.
+- **If Windows Defender SmartScreen appears:** Click **More info** → **Run anyway** (the portable package is unsigned open-source software).
+
+### Step 3: Download Free Studio SoundFonts, Plugins, Sheet PDF & AI (1 Click Inside the App)
+You do **not** have to hunt for SoundFonts, VST plugins, or install Python manually:
+1. Click **`Get Add-ons`** in the top header bar (or **`Download Free SoundFonts & VST3/CLAP Plugins...`** in the right-hand **VST & Banks** panel).
+2. Click **`Install Recommended Pack`** to automatically download & install:
+   - **YDP Concert Grand Piano** (113 MB SF2 — warm concert grand piano)
+   - **MuseScore General (.sf3)** & **GeneralUser GS v2.0 (.sf2)** (full 128-instrument GM + drum banks)
+   - **Dragonfly Reverb Suite (VST3 + CLAP)** (Concert Hall, Plate, Room, Early Reflections)
+   - **LilyPond 2.24.4** (vector Sheet Music PDF engraver)
+3. Want even richer sounds or AI MP3 → MIDI? In the same **Get Add-ons** window you can optionally click **Download** on:
+   - **Salamander Grand Piano V3 (Yamaha C5 — 1.2 GB SF2)**, **FluidR3 GM (.sf2)**, **Sonatina Symphonic Orchestra (.sf2)**
+   - **Surge XT 1.3.4 (VST3 + CLAP)** synthesizer & FX suite
+   - **AI Audio-to-MIDI Engine** (~2.2 GB — downloads standalone `uv` + Python 3.11 + PyTorch, **automatically installing CUDA 12.4 if you have an NVIDIA GPU or CPU mode otherwise** — no prior Python install required)
+   - **ByteDance Piano CRNN (164 MB)** & **YourMT3+ MoE (724 MB)** neural checkpoints for maximum solo piano and multi-instrument AI accuracy.
+4. *(Optional for MP3 / M4A / FLAC AI transcription & 320 kbps MP3 audio export)* Install **FFmpeg** once from PowerShell or Command Prompt:
+   ```powershell
+   winget install Gyan.FFmpeg
+   ```
+   *(Restart GrandVirtuoso after installing `winget install Gyan.FFmpeg` so `ffmpeg.exe` is on `PATH`.)*
+
+---
+
+## 2. Quick Start — Linux (AppImage)
+
+The Linux AppImage bundles GrandVirtuoso, `libgrandvirtuoso_engine.so`, `libfluidsynth.so.3`, and the default `MuseScore_General.sf3` SoundFont, while using your system's native GTK4 + Libadwaita libraries for crisp Wayland/X11 rendering.
+
+### Step 1: Install Required System Libraries & `ffmpeg`
+Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmpeg once using your distro's package manager:
+
+- **Ubuntu / Debian / Linux Mint / Pop!_OS:**
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 libpulse0 ffmpeg
+  # Optional if AppImage asks for libfuse2 on Ubuntu 22.04 / 24.04:
+  sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
+  ```
+- **Fedora:**
+  ```bash
+  sudo dnf install -y python3 python3-gobject gtk4 libadwaita pulseaudio-libs ffmpeg fuse-libs
+  ```
+- **Arch Linux / Manjaro / EndeavourOS:**
+  ```bash
+  sudo pacman -S --needed python python-gobject gtk4 libadwaita libpulse ffmpeg fuse2
+  ```
+
+### Step 2: Download, Make Executable & Run
+1. Download **`GrandVirtuoso-Linux-x86_64.AppImage`** from [**GitHub Releases**](https://github.com/cauvang32/GrandVirtuoso/releases).
+2. Make it executable and launch:
+   ```bash
+   chmod +x GrandVirtuoso-Linux-x86_64.AppImage
+   ./GrandVirtuoso-Linux-x86_64.AppImage
+   ```
+   *(If FUSE is unavailable in your container or kernel, run `./GrandVirtuoso-Linux-x86_64.AppImage --appimage-extract-and-run`.)*
+
+### Step 3: Install Add-ons Inside the App
+- Click **`Get Add-ons`** in the header bar to 1-click install **YDP Concert Grand**, **Salamander Grand Piano V3**, **GeneralUser GS**, **FluidR3 GM**, **Sonatina Symphonic Orchestra**, **Dragonfly Reverb**, **Surge XT**, **LilyPond 2.24.4**, and the **AI Audio-to-MIDI Engine** + checkpoints into `~/.local/share/grandvirtuoso/` (ready immediately without restarting).
+
+---
+
+## 3. Key Capabilities
+
+### Studio Synthesis, VST3 / CLAP & 32-bit DSP Engine (`engine/`)
+- **Native 48 kHz C++ Engine**: `libfluidsynth.so.3` / `libfluidsynth-3.dll` (512 voices, 7th-order sinc interpolation) paired with an in-process **CLAP 1.2.10** & **VST3** instrument & FX plugin host. Proper GM routing sends Acoustic Piano (`0..1`) to your Concert Piano bank and Electric Pianos (`2..5`) + ensemble tracks to your GM bank or custom VST3/CLAP overrides.
 - **32-bit Float Studio Mastering Chain**: Sympathetic damper-pedal resonance, 3-band musical EQ, bass-anchored stereo imaging, 8-channel Walsh-Hadamard FDN Concert Hall Reverb, and a 5 ms look-ahead true-peak soft limiter.
-- **Offline Studio SoundFonts & Plugins**: Pre-configured for **Salamander Grand Piano V3**, **YDP Concert Grand**, **MuseScore General**, **Surge XT**, **Odin2**, **Sforzando / Dexed**, and orchestral VST3/CLAP instruments.
-- **60fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, and lossless **24-bit WAV/FLAC** or **320 kbps MP3** export.
+- **60 fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, A–B loop, tempo/transpose controls, and offline **24-bit WAV / FLAC / 320 kbps MP3** export.
 
-### 2. AI Audio → MIDI Transcriber (`ai_transcriber/`)
-- **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend selection across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on your system's VRAM and RAM.
-  - **Solo / Dual-AI Piano**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** ensemble (`--mode solo`, `--mode ensemble`).
-  - **Full Song → Chosen Instrument(s) (`--mode target`, Piano Default)**: Select any target instrument subset from a 12-instrument set list (**Grand Piano**, **Electric Piano**, **Acoustic/Electric Guitar**, **Bass / Synth Bass**, **Synth Lead**, **Synth Pad**, **Strings**, **Brass**, **Winds**, **Vocals**, **Drum Kit**), with optional melodic arrangement (`--arrange`) when an instrument isn't naturally in the mix.
-  - **Ultra-Studio Multi-Instrument + Vocals + Drums (`--mode multi`)**: Fine-tuned **HTDemucs_ft** 4-stem ensemble separation followed by **YourMT3+ `YPTF.MoE+Multi (PS)`** Mixture-of-Experts Transformer inference per active stem, **STFT Electronic Timbre Refinement** (`Synth Bass` / `Synth Lead`), **Acoustic Per-Note Velocity Reconstruction**, **CPJKU Beat This!** BPM tracking, and Channel 9 Drum separation.
-- **Studio Cleanup & Left/Right Hand Splitting**: Removes harmonic overtones, de-blips micro-fragments, preserves drum hits, smooths sustain pedals, and assigns tracks cleanly by GM program.
+### AI Audio → MIDI Transcriber (`ai_transcriber/`)
+- **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on detected VRAM and RAM.
+  - **Solo / Dual-AI Ensemble Piano (`--mode solo`, `--mode ensemble`)**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** consensus with sustain pedal (`CC64`) capture.
+  - **Full Song → Chosen Instrument(s) (`--mode target`, Piano default)**: Pick any subset of 12 instruments (**Grand Piano**, **Electric Piano**, **Acoustic/Electric Guitar**, **Bass / Synth Bass**, **Synth Lead**, **Synth Pad**, **Strings**, **Brass**, **Winds**, **Vocals**, **Drum Kit**), with optional melodic arrangement (`--arrange`).
+  - **Ultra-Studio Multi-Instrument (`--mode multi`)**: Fine-tuned **HTDemucs_ft** 4-stem separation + **YourMT3+ `YPTF.MoE+Multi (PS)`** + **Hybrid Sub-Bass Tracker** (fuses `YourMT3+` with onset-aware `pyin` for pure electronic/synth sub-bass) + **Instrument-Aware Stutter-Stitching** (merges choppy micro-fragments on sustained Strings/Synths/Bass) + **Anti-Scatter Track Consolidation** (cleans fragmented GM classes into cohesive FL Studio-ready tracks) + vocal bleed guard + **STFT Velocity Reconstruction** + Channel 9 Drums.
 
-### 3. Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
-- **Neural Beat, Downbeat & Meter Fidelity**: Uses **CPJKU Beat This!** (`ISMIR 2024` Transformer across GPU / Integrated GPU / CPU) while preserving explicit MIDI `4/4` / `3/4` / `2/4` time signatures and key signature headers.
-- **Biomechanical Playability Optimizer**:
-  - **Standard** (<= 14 semitone span, up to 4 notes/hand, 16th-note grid)
-  - **Easy / Sight-Reading** (<= 12 semitone span, max 2 notes/hand, 8th-note grid, fingerings)
-  - **Virtuoso** (full concert chords up to 5 notes/hand)
-- **Clean Readable Engraving (`LilyPond 2.24.4` + `music21`)**: Explicit MIDI key-signature priority + Krumhansl-Schmuckler fallback, **1/16 Duration Smoothing** (removes beat-overhang ties and micro-rests), **`strip_trailing_silence()`** (trims empty trailing measures), chord symbols, dynamics, sustain pedals, and **MusicXML** export.
+### Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
+- **Neural Beat, Downbeat & Meter Fidelity**: **CPJKU Beat This!** beat alignment preserving explicit MIDI time signatures (`4/4`, `3/4`, `2/4`) and key signatures.
+- **Playability Profiles**: **Standard**, **Easy / Sight-Reading**, and **Virtuoso**, plus **1/16 Duration Smoothing**, **`strip_trailing_silence()`**, chord symbols, fingerings, dynamics, pedals, and **MusicXML** export via **LilyPond 2.24.4**.
 
-## Usage
+---
 
-### Graphical Studio (`GTK4`)
+## 4. Using GrandVirtuoso Studio (GUI & CLI)
+
+### GUI Workflow
+- **Play MIDI:** Drag & drop any `.mid` / `.midi` file onto the window (or click **`Open MIDI`** / **`Add Folder`**). Switch SoundFonts, VST3/CLAP overrides, Reverb presets, Humanizer, or individual Track Mixer mute/solo/instrument plugins in the right panel.
+- **Convert MP3/Audio → MIDI:** Click **`AI MP3 → MIDI`** (or drop an `.mp3`/`.wav`/`.flac`/`.ogg`/`.m4a` onto the window), choose Solo Piano / Target Instruments / Dual-AI Ensemble / Full-Song Multi-Instrument, and click Start.
+- **Export Sheet PDF:** Click **`Sheet PDF`** to render readable piano or full-score sheet music (plus optional `.musicxml`).
+- **Render Studio Audio:** Click **`Export Audio`** to render 24-bit WAV, lossless FLAC, or 320 kbps MP3.
+
+### Keyboard Shortcuts (Player)
+- `Space`: Play / Pause
+- `Left` / `Right`: Seek ±5s
+- `Up` / `Down`: Volume ±5%
+- `N` / `P`: Next / Previous piece in Library
+- `L`: Toggle Loop
+- `Escape`: Stop / All Notes Off
+
+### Command-Line Tools (when running from source or inside `ai_venv`)
 ```bash
-grandvirtuoso
-# or
-python3 grandvirtuoso.py
-```
-- **Open MIDI**: Drag & drop `.mid`/`.midi` files, click **Open**, or **Add Folder** (starts blank by default).
-- **AI Audio → MIDI**: Click **AI Transcribe** in the header bar (optionally toggle **Also generate Playable Sheet Music PDF**).
-- **Sheet Music PDF**: Click **Sheet PDF** in the header bar to engrave any loaded or selected MIDI into a human-playable PDF (+ optional MusicXML).
-
-### Command-Line Tools
-```bash
-# Transcribe solo piano, chosen target instrument(s), or full-band electronic/orchestral mix (Auto GPU / iGPU / CPU)
+# Transcribe solo piano, chosen instrument(s), or full electronic/orchestral mix (Auto GPU / iGPU / CPU)
 grandvirtuoso-ai song.mp3 song.mid --mode solo --device auto
 grandvirtuoso-ai song.mp3 piano.mid --mode target --instruments piano --arrange --device auto
 grandvirtuoso-ai electronic_song.mp3 synth_bass_drums.mid --mode target --instruments synth_lead,bass,drums --device auto
@@ -48,19 +135,82 @@ grandvirtuoso-ai electronic_song.mp3 full_multi.mid --mode multi --device auto
 # Engrave playable sheet music PDF (+ editable .musicxml)
 grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml
 
-# Engrave AI MIDI using Beat This! neural beat alignment from the original audio
+# Engrave AI MIDI using Beat This! neural beat alignment from original audio
 grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standard --musicxml
 ```
 
-### Keyboard Shortcuts (Player)
-- `Space`: Play / Pause
-- `Left` / `Right`: Seek ±5s
-- `Up` / `Down`: Volume ±5%
-- `N` / `P`: Next / Previous piece
-- `L`: Toggle Loop
-- `Escape`: Stop / All Notes Off
+---
 
-## Verification
+## 5. Where Files Are Stored (Windows vs Linux)
+
+All in-app downloads via **Get Add-ons** go into your per-user writable data directory (and custom files placed in standard system folders or next to the app are also auto-discovered):
+
+| Asset Type | Windows User Folder | Linux User Folder |
+|---|---|---|
+| **In-App Downloads Root** | `%LOCALAPPDATA%\GrandVirtuoso\` | `~/.local/share/grandvirtuoso/` |
+| **SoundFonts (`.sf2` / `.sf3`)** | `%LOCALAPPDATA%\GrandVirtuoso\soundfonts\`<br>Also scans `<App>\soundfonts\` & `~/Documents/SoundFonts` | `~/.local/share/grandvirtuoso/soundfonts/`<br>Also scans `~/.local/share/soundfonts`, `/usr/share/sounds/sf2`, `~/Documents/SoundFonts` |
+| **VST3 / CLAP Plugins** | `%LOCALAPPDATA%\GrandVirtuoso\plugins\vst3` & `clap`<br>Also scans `C:\Program Files\Common Files\VST3` & `CLAP` | `~/.local/share/grandvirtuoso/plugins/vst3` & `clap`<br>Also scans `~/.vst3`, `~/.clap`, `/usr/lib/vst3`, `/usr/lib/clap` |
+| **LilyPond 2.24.4** | `%LOCALAPPDATA%\GrandVirtuoso\vendor\lilypond\bin\lilypond.exe` | `~/.local/share/grandvirtuoso/vendor/lilypond/bin/lilypond` |
+| **AI Runtime (`ai_venv`)** | `%LOCALAPPDATA%\GrandVirtuoso\ai_venv\` | `~/.local/share/grandvirtuoso/ai_venv/` |
+| **AI Checkpoints** | `%LOCALAPPDATA%\GrandVirtuoso\ai_models\` | `~/.local/share/grandvirtuoso/ai_models/` |
+| **App Settings** | `%APPDATA%\GrandVirtuoso\settings.json` | `~/.config/grandvirtuoso/settings.json` |
+
+---
+
+## 6. Building & Running From Source (Developers)
+
+### Linux (Ubuntu / Debian)
+```bash
+git clone https://github.com/cauvang32/GrandVirtuoso.git
+cd GrandVirtuoso
+
+# 1. System build & GTK4 runtime deps
+sudo apt-get update
+sudo apt-get install -y g++ git curl wget file libfluidsynth3 libpulse0 \
+  python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg desktop-file-utils
+
+# 2. Fetch CLAP 1.2.10 + Steinberg VST3 pluginterfaces and compile native engine
+./engine/fetch_sdks.sh
+./engine/build.sh
+
+# 3. Launch Studio (use 'Get Add-ons' inside the GUI to fetch SoundFonts, plugins & AI)
+python3 grandvirtuoso.py
+
+# Optional: build distributable Linux AppImage (dist/GrandVirtuoso-Linux-x86_64.AppImage)
+./packaging/build_appimage.sh
+```
+
+### Windows (MSYS2 UCRT64 Shell)
+1. Install [**MSYS2**](https://www.msys2.org/) and open the **`MSYS2 UCRT64`** terminal (important: use **UCRT64**, not MSYS or MINGW64).
+2. Install toolchain, GTK4, Libadwaita, FluidSynth, and PyGObject:
+   ```bash
+   pacman -Syu --noconfirm
+   pacman -S --noconfirm --needed \
+     git curl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils \
+     mingw-w64-ucrt-x86_64-fluidsynth mingw-w64-ucrt-x86_64-gtk4 \
+     mingw-w64-ucrt-x86_64-libadwaita mingw-w64-ucrt-x86_64-python \
+     mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-python-cairo \
+     mingw-w64-ucrt-x86_64-librsvg mingw-w64-ucrt-x86_64-adwaita-icon-theme
+   ```
+3. Clone, build native DLL, and run or package the portable zip:
+   ```bash
+   git clone https://github.com/cauvang32/GrandVirtuoso.git
+   cd GrandVirtuoso
+   ./engine/fetch_sdks.sh
+   ./engine/build_windows.sh
+
+   # Run directly from MSYS2 UCRT64:
+   python3 grandvirtuoso.py
+
+   # Or package self-contained dist/GrandVirtuoso-Windows-x64.zip:
+   ./packaging/build_windows_portable.sh
+   ```
+
+---
+
+## 7. Verification & Creating GitHub Releases
+
+Run the verification suites locally:
 ```bash
 python3 tests/verify_engine.py
 python3 tests/verify_v2.py
@@ -68,27 +218,23 @@ python3 tests/verify_v2.py
 ./ai_venv/bin/python tests/verify_sheet_engraver.py
 ```
 
-## GitHub Builds (Linux AppImage & Windows x64)
-Every push or PR to `main` automatically builds both desktop packages via GitHub Actions ([.github/workflows/build.yml](.github/workflows/build.yml)):
-- **Linux x86_64 AppImage**: `GrandVirtuoso-Linux-x86_64.AppImage` (via `packaging/build_appimage.sh`)
-- **Windows x64 Portable**: `GrandVirtuoso-Windows-x64.zip` with WinMM native audio, GTK4/Libadwaita, FluidSynth, & VST3/CLAP host (via `packaging/build_windows_portable.sh`)
-
-To build locally:
+CI/CD via [.github/workflows/build.yml](.github/workflows/build.yml) automatically builds `GrandVirtuoso-Linux-x86_64.AppImage` and `GrandVirtuoso-Windows-x64.zip` on every push to `main` (available under **Actions → Artifacts**), and publishes a public GitHub Release when a `v*` tag is pushed:
 ```bash
-# Linux AppImage
-./engine/build.sh && ./packaging/build_appimage.sh
-
-# Windows x64 Portable (inside MSYS2 UCRT64 shell)
-./engine/build_windows.sh && ./packaging/build_windows_portable.sh
+git tag -a v2.0.0 -m "GrandVirtuoso Studio v2.0.0"
+git push origin v2.0.0
 ```
 
-## Pushing to GitHub & Creating a Release
-Large binary assets (`soundfonts/`, `plugins/`, `vendor/`, `ai_venv/`, `ai_models/`, `dist/`, compiled `.so`/`.dll`, and media/PDFs) are excluded automatically via `.gitignore`.
-```bash
-git remote add origin https://github.com/<your-username>/GrandVirtuoso.git
-git push -u origin main
+---
 
-# Optional: trigger an automated GitHub Release with AppImage + Windows x64 ZIP attached
-git tag v1.0.0
-git push origin v1.0.0
-```
+## 8. Troubleshooting FAQ
+
+- **No sound when playing MIDI on Windows/Linux:**
+  Open **Get Add-ons** and confirm at least one SoundFont is installed (`MuseScore_General.sf3` is pre-bundled in releases), then check that **Concert Piano SoundFont** and **Orchestra & Band GM Bank** in the right panel are not `"None"`.
+- **Windows Defender SmartScreen warning on `GrandVirtuoso.vbs` / `.bat`:**
+  Click **More info** → **Run anyway**. Ensure you extracted the `.zip` into a normal folder first.
+- **`AI MP3 → MIDI` says `ffmpeg` failed or audio won't decode:**
+  Install FFmpeg (`winget install Gyan.FFmpeg` on Windows, or `sudo apt install ffmpeg` / `dnf` / `pacman` on Linux) and reopen GrandVirtuoso.
+- **Linux AppImage says `dlopen(): error loading libfuse.so.2`:**
+  Install `libfuse2` / `libfuse2t64` (`fuse2` on Arch, `fuse-libs` on Fedora), or run with `--appimage-extract-and-run`.
+- **Slow AI transcription / no NVIDIA GPU:**
+  The **AI Audio-to-MIDI Engine** installer automatically detects whether `nvidia-smi` is available and configures CUDA or CPU accordingly; in `AI MP3 → MIDI`, leave Hardware set to **Auto**.
