@@ -79,57 +79,107 @@ find "$PKG_DIR/ucrt64/lib/gdk-pixbuf-2.0" -name "loaders.cache" | while read -r 
     fi
 done
 
-echo "[6/7] Collecting UCRT64 DLL closure..."
-TARGETS=()
-TARGETS+=("$PKG_DIR/engine/grandvirtuoso_engine.dll")
-TARGETS+=("$PKG_DIR/ucrt64/bin/python.exe")
-
+echo "[6/7] Collecting transitive UCRT64 PE DLL closure..."
 for seed in \
+    "$UCRT/bin/libpython"*.dll \
+    "$UCRT/bin/libgirepository"*.dll \
+    "$UCRT/bin/libglib"*.dll \
+    "$UCRT/bin/libgobject"*.dll \
+    "$UCRT/bin/libgio"*.dll \
+    "$UCRT/bin/libgmodule"*.dll \
+    "$UCRT/bin/libcairo"*.dll \
     "$UCRT/bin/libfluidsynth"*.dll \
-    "$UCRT/bin/libgtk-4-1.dll" \
-    "$UCRT/bin/libadwaita-1-0.dll" \
-    "$UCRT/bin/librsvg-2-2.dll"; do
+    "$UCRT/bin/libgtk-4"*.dll \
+    "$UCRT/bin/libadwaita"*.dll \
+    "$UCRT/bin/librsvg"*.dll; do
     if [ -f "$seed" ]; then
         base="$(basename "$seed")"
         if [ ! -e "$PKG_DIR/ucrt64/bin/$base" ]; then
             cp -L "$seed" "$PKG_DIR/ucrt64/bin/$base"
         fi
-        TARGETS+=("$PKG_DIR/ucrt64/bin/$base")
     fi
 done
 
-while IFS= read -r -d '' f; do
-    TARGETS+=("$f")
-done < <(find "$PKG_DIR/ucrt64/lib" -type f \( -name "*.pyd" -o -name "*.dll" \) -print0)
+PKG_DIR_WIN="$(cygpath -m "$PKG_DIR" 2>/dev/null || echo "$PKG_DIR")"
+UCRT_WIN="$(cygpath -m "$UCRT" 2>/dev/null || echo "$UCRT")"
+python3 - "$PKG_DIR_WIN" "$UCRT_WIN" <<'EOF'
+import os
+import re
+import shutil
+import subprocess
+import sys
 
-copy_ucrt_deps() {
-    for t in "$@"; do
-        [ -f "$t" ] || continue
-        (ldd "$t" 2>/dev/null || true) | awk -v prefix="$UCRT/bin/" '
-            {
-                pref_low = tolower(prefix)
-                for (i=1; i<=NF; i++) {
-                    tok_low = tolower($i)
-                    if (index(tok_low, pref_low) == 1 && tok_low ~ /\.dll$/) {
-                        print $i
-                    }
-                }
-            }
-        ' | while read -r dll_path; do
-            if [ -f "$dll_path" ]; then
-                base="$(basename "$dll_path")"
-                if [ ! -e "$PKG_DIR/ucrt64/bin/$base" ]; then
-                    cp -L "$dll_path" "$PKG_DIR/ucrt64/bin/$base"
-                fi
-            fi
-        done
-    done
-}
+pkg_dir, ucrt_dir = sys.argv[1], sys.argv[2]
+ucrt_bin = os.path.join(ucrt_dir, "bin")
+pkg_bin = os.path.join(pkg_dir, "ucrt64", "bin")
+objdump_bin = shutil.which("objdump") or os.path.join(ucrt_bin, "objdump.exe")
 
-copy_ucrt_deps "${TARGETS[@]}"
-# Second pass over copied bin/*.dll to guarantee full transitive closure
-BIN_DLLS=("$PKG_DIR/ucrt64/bin/"*.dll)
-copy_ucrt_deps "${BIN_DLLS[@]}"
+ucrt_map = {}
+for fn in os.listdir(ucrt_bin):
+    full = os.path.join(ucrt_bin, fn)
+    if os.path.isfile(full) and fn.lower().endswith(".dll"):
+        ucrt_map[fn.lower()] = full
+
+dll_re = re.compile(r"DLL Name:\s*(\S+)", re.IGNORECASE)
+scanned = set()
+copied = 0
+
+while True:
+    to_scan = []
+    for root, _dirs, files in os.walk(pkg_dir):
+        for fn in files:
+            low = fn.lower()
+            if low.endswith((".exe", ".dll", ".pyd")):
+                full = os.path.join(root, fn)
+                if full not in scanned:
+                    to_scan.append(full)
+    if not to_scan:
+        break
+
+    new_round = 0
+    for pe in to_scan:
+        scanned.add(pe)
+        try:
+            out = subprocess.check_output(
+                [objdump_bin, "-p", pe],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                errors="replace",
+            )
+        except Exception:
+            continue
+        for match in dll_re.findall(out):
+            dep_low = match.strip().lower()
+            src = ucrt_map.get(dep_low)
+            if not src:
+                continue
+            dst = os.path.join(pkg_bin, os.path.basename(src))
+            if not os.path.exists(dst):
+                shutil.copy2(src, dst)
+                copied += 1
+                new_round += 1
+    if new_round == 0:
+        break
+
+total_dlls = sum(1 for fn in os.listdir(pkg_bin) if fn.lower().endswith(".dll"))
+print(f"PE closure complete: scanned {len(scanned)} binaries, added {copied} DLLs ({total_dlls} DLLs total in ucrt64/bin)")
+EOF
+
+# Register portable ucrt64/bin via Python sitecustomize so python.exe finds _gi / pycairo DLLs on Windows 3.8+
+SITE_PKGS="$PKG_DIR/ucrt64/lib/$PY_VER_DIR/site-packages"
+mkdir -p "$SITE_PKGS"
+cat > "$SITE_PKGS/sitecustomize.py" <<'EOF'
+import os
+import sys
+
+if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+    for _cand in (os.path.dirname(sys.executable), os.path.join(sys.prefix, "bin")):
+        if os.path.isdir(_cand):
+            try:
+                os.add_dll_directory(_cand)
+            except OSError:
+                pass
+EOF
 
 # Ensure libfluidsynth-3.dll exists if a versioned DLL was matched
 if [ ! -e "$PKG_DIR/ucrt64/bin/libfluidsynth-3.dll" ]; then
