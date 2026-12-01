@@ -49,6 +49,7 @@ jobs:
       - name: Build Linux AppImage
         run: |
           ./packaging/build_appimage.sh
+          test -s dist/AppDir/usr/share/grandvirtuoso/soundfonts/MuseScore_General.sf3
           test -s dist/GrandVirtuoso-Linux-x86_64.AppImage
           file dist/GrandVirtuoso-Linux-x86_64.AppImage
 
@@ -116,14 +117,17 @@ jobs:
           PYTHONPATH="$PKG_WIN" \
           GI_TYPELIB_PATH="$PKG_WIN/ucrt64/lib/girepository-1.0" \
           "$PWD/dist/GrandVirtuoso-Windows-x64/ucrt64/bin/python.exe" -c "
-          from grandvirtuoso.engine_bridge import EngineBridge
+          from grandvirtuoso.engine_bridge import EngineBridge, discover_soundfonts
           import gi
           gi.require_version('Gtk', '4.0')
           gi.require_version('Adw', '1')
           from gi.repository import Gtk, Adw
           e = EngineBridge()
+          p_sfs, gm_sfs = discover_soundfonts()
+          assert len(p_sfs) >= 1 and len(gm_sfs) >= 1, f'No bundled soundfonts: {p_sfs}, {gm_sfs}'
+          assert e.load_soundfonts(gm_sfs[0][1], p_sfs[0][1]), 'Failed to load bundled soundfont'
           e.destroy()
-          print('Portable Windows bundle self-contained check OK')
+          print('Portable Windows bundle self-contained check OK:', gm_sfs[0][0])
           "
           python3 -c "
           import zipfile
@@ -133,6 +137,7 @@ jobs:
               'GrandVirtuoso-Windows-x64/GrandVirtuoso.bat',
               'GrandVirtuoso-Windows-x64/GrandVirtuoso.vbs',
               'GrandVirtuoso-Windows-x64/engine/grandvirtuoso_engine.dll',
+              'GrandVirtuoso-Windows-x64/soundfonts/MuseScore_General.sf3',
               'GrandVirtuoso-Windows-x64/ucrt64/bin/python.exe',
           ):
               assert req in names, f'Missing in zip: {req}'

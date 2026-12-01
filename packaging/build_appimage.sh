@@ -38,6 +38,12 @@ cp -a "$ROOT/assets/." "$APP_SHARE/assets/"
 cp "$ROOT/engine/libgrandvirtuoso_engine.so" "$APP_SHARE/engine/"
 find "$APP_SHARE" -type d -name "__pycache__" -prune -exec rm -rf {} +
 
+if [ "${GV_SKIP_SOUNDFONT:-0}" != "1" ]; then
+    echo "Bundling default GM SoundFont (MuseScore_General.sf3)..."
+    DEFAULT_SF="$(bash "$DIR/fetch_default_soundfont.sh")"
+    cp "$DEFAULT_SF" "$APP_SHARE/soundfonts/MuseScore_General.sf3"
+fi
+
 # Bundle libfluidsynth.so.3 and its standalone synth/codec runtime deps
 # Exclude glibc, C++ stdlib, PulseAudio/PipeWire/JACK/ALSA daemons, X11/Wayland/GTK
 FLUID_SO="$(ldconfig -p | awk '/libfluidsynth\.so\.3 .*x86-64/ {print $NF; exit}')"
@@ -54,7 +60,7 @@ if [ -n "$FLUID_SO" ] && [ -f "$FLUID_SO" ]; then
     echo "Bundling FluidSynth: $FLUID_SO"
     cp -L "$FLUID_SO" "$APPDIR/usr/lib/libfluidsynth.so.3"
     EXCLUDE_RE='/(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libstdc\+\+\.so|libgcc_s\.so|libpulse|libpipewire|libjack|libasound|libdbus|libsystemd|libX11|libXext|libXau|libXdmcp|libXcursor|libXfixes|libXi\.so|libXrandr|libXrender|libXss|libXtst|libxcb|libwayland|libdrm|libgbm|libdecor|libxkbcommon|libgtk|libgdk|libadwaita|libglib|libgobject|libgio|libgmodule|libgthread|libffi|libz\.so|libpcre|libexpat)'
-    ldd "$FLUID_SO" | awk '/=> \// {print $3}' | grep -Ev "$EXCLUDE_RE" | while read -r dep; do
+    (ldd "$FLUID_SO" 2>/dev/null || true) | awk '/=> \// {print $3}' | grep -Ev "$EXCLUDE_RE" | while read -r dep; do
         if [ -f "$dep" ]; then
             base="$(basename "$dep")"
             [ -e "$APPDIR/usr/lib/$base" ] || cp -L "$dep" "$APPDIR/usr/lib/$base"

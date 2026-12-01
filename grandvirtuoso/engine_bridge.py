@@ -11,6 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .asset_manager import user_plugins_dir, user_soundfonts_dir
 from .midi_parser import MidiEvent
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -237,6 +238,7 @@ def discover_soundfonts() -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]
     """Return (piano_soundfonts, gm_soundfonts) as [(display_name, path), ...]."""
     search_dirs = [
         SOUNDFONTS_DIR,
+        user_soundfonts_dir(),
         os.path.expanduser("~/Documents/SoundFonts"),
         os.path.expanduser("~/.local/share/soundfonts"),
         "/usr/share/sounds/sf2",
@@ -592,9 +594,12 @@ class EngineBridge:
 
 def discover_plugins(engine: EngineBridge) -> Tuple[List[PluginEntry], List[PluginEntry]]:
     """Scan local and system CLAP & VST3 directories, returning (instruments, fx_plugins)."""
+    u_plug = user_plugins_dir()
     search_dirs = [
         os.path.join(PLUGINS_DIR, "clap"),
         os.path.join(PLUGINS_DIR, "vst3"),
+        os.path.join(u_plug, "clap"),
+        os.path.join(u_plug, "vst3"),
         os.path.expanduser("~/.clap"),
         os.path.expanduser("~/.vst3"),
     ]

@@ -16,14 +16,28 @@ from .quantizer import LilyItem, MeasureVoices
 from .theory import KeyInfo, midi_to_lily_pitch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_VENDOR_LILYPOND = os.path.join(
-    PROJECT_ROOT,
-    "vendor",
-    "lilypond",
-    "bin",
-    "lilypond.exe" if sys.platform == "win32" else "lilypond",
-)
-LILYPOND_BIN = _VENDOR_LILYPOND if os.path.isfile(_VENDOR_LILYPOND) else (shutil.which("lilypond") or _VENDOR_LILYPOND)
+_LILYPOND_EXE = "lilypond.exe" if sys.platform == "win32" else "lilypond"
+_VENDOR_LILYPOND = os.path.join(PROJECT_ROOT, "vendor", "lilypond", "bin", _LILYPOND_EXE)
+
+
+def find_lilypond_bin() -> str:
+    """Resolve LilyPond 2.24.4 executable from bundled vendor, per-user downloads, or system PATH."""
+    if os.path.isfile(_VENDOR_LILYPOND):
+        return _VENDOR_LILYPOND
+    override = os.environ.get("GRANDVIRTUOSO_DATA_DIR")
+    if override:
+        user_data = os.path.abspath(override)
+    elif sys.platform == "win32":
+        user_data = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "GrandVirtuoso")
+    else:
+        user_data = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "grandvirtuoso")
+    user_lp = os.path.join(user_data, "vendor", "lilypond", "bin", _LILYPOND_EXE)
+    if os.path.isfile(user_lp):
+        return user_lp
+    return shutil.which("lilypond") or _VENDOR_LILYPOND
+
+
+LILYPOND_BIN = find_lilypond_bin()
 
 
 @dataclass
@@ -302,8 +316,11 @@ def generate_lilypond_source(
 
 def compile_lilypond_to_pdf(ly_source: str, out_pdf_path: str) -> str:
     """Write .ly next to out_pdf_path (or temp) and compile to PDF with LilyPond 2.24.4."""
-    if not os.path.isfile(LILYPOND_BIN):
-        raise FileNotFoundError(f"LilyPond binary missing: {LILYPOND_BIN}")
+    lp_bin = find_lilypond_bin()
+    if not os.path.isfile(lp_bin):
+        raise FileNotFoundError(
+            f"LilyPond binary missing: {lp_bin}. Install via GrandVirtuoso -> Get Add-ons."
+        )
 
     out_abs = os.path.abspath(out_pdf_path)
     out_dir = os.path.dirname(out_abs)
@@ -314,7 +331,7 @@ def compile_lilypond_to_pdf(ly_source: str, out_pdf_path: str) -> str:
     with open(ly_path, "w", encoding="utf-8") as f:
         f.write(ly_source)
 
-    cmd = [LILYPOND_BIN, "--pdf", "-dno-point-and-click", "-o", base_no_ext, ly_path]
+    cmd = [lp_bin, "--pdf", "-dno-point-and-click", "-o", base_no_ext, ly_path]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0 or not os.path.isfile(out_abs):
         raise RuntimeError(f"LilyPond failed (rc={proc.returncode}):\n{proc.stderr[-800:]}")

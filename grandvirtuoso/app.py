@@ -16,6 +16,14 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
+from .asset_manager import (  # noqa: E402
+    ASSET_CATALOG,
+    get_user_data_dir,
+    install_asset,
+    install_recommended_pack,
+    is_asset_installed,
+    resolve_ai_python,
+)
 from .engine_bridge import (  # noqa: E402
     ACOUSTIC_PRESETS,
     PROJECT_ROOT,
@@ -34,14 +42,12 @@ from .piano_visualizer import PianoVisualizer, StereoVuMeter  # noqa: E402
 
 STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.css")
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
-_AI_VENV_PY = (
-    os.path.join(PROJECT_ROOT, "ai_venv", "Scripts", "python.exe")
-    if sys.platform == "win32"
-    else os.path.join(PROJECT_ROOT, "ai_venv", "bin", "python")
-)
-AI_PYTHON = _AI_VENV_PY if os.path.isfile(_AI_VENV_PY) else sys.executable
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
 SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
+
+
+def _get_ai_python() -> str:
+    return resolve_ai_python() or sys.executable
 
 
 def fmt_time(sec: float) -> str:
@@ -241,6 +247,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         open_btn.connect("clicked", self._on_open_midi_clicked)
         header.pack_end(open_btn)
 
+        addons_btn = Gtk.Button(label="Get Add-ons")
+        addons_btn.set_tooltip_text("Download free SoundFonts, VST3/CLAP Reverb, Sheet PDF Engraver & AI Engine")
+        addons_btn.connect("clicked", lambda _b: self._open_assets_manager_dialog())
+        header.pack_end(addons_btn)
+
         outer_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         toolbar_view.set_content(outer_vbox)
 
@@ -430,6 +441,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         btn_row.append(custom_sf_btn)
         btn_row.append(custom_plug_btn)
         vbox.append(btn_row)
+
+        dl_assets_btn = Gtk.Button(label="Download Free SoundFonts & VST3/CLAP Plugins...")
+        dl_assets_btn.add_css_class("suggested-action")
+        dl_assets_btn.connect("clicked", lambda _b: self._open_assets_manager_dialog())
+        vbox.append(dl_assets_btn)
 
         force_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         force_lbl = Gtk.Label(label="Force Solo Grand Piano")
@@ -774,6 +790,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             self._fx_dd.set_selected(1)
 
     def _on_master_fx_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
         sel = int(dropdown.get_selected())
         if sel == 0:
             self._engine.set_master_fx("", 0)
@@ -851,6 +869,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._engine.set_master_fx_param(param_id, v)
 
     def _on_global_inst_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
         sel = int(dropdown.get_selected())
         if sel == 0:
             self._engine.set_track_plugin(-1, "", 0)
@@ -1133,6 +1153,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         return os.path.splitext(os.path.basename(path))[0][:18] or "Default"
 
     def _on_piano_sf_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
         idx = int(dropdown.get_selected())
         if 0 <= idx < len(self._piano_sf_paths):
             path = self._piano_sf_paths[idx]
@@ -1140,6 +1162,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 self._switch_piano_soundfont(path)
 
     def _on_gm_sf_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
         idx = int(dropdown.get_selected())
         if 0 <= idx < len(self._gm_sf_paths):
             path = self._gm_sf_paths[idx]
@@ -1575,10 +1599,292 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         dlg.set_child(box)
         dlg.present(self)
 
+    # ------------------------------------------------------------------ Studio Assets & Add-ons Manager
+    def _refresh_soundfonts_and_plugins(self) -> None:
+        self._piano_sfs, self._gm_sfs = discover_soundfonts()
+        self._piano_sf_names = [n for n, _ in self._piano_sfs]
+        self._piano_sf_paths = [p for _, p in self._piano_sfs]
+        self._gm_sf_names = [n for n, _ in self._gm_sfs]
+        self._gm_sf_paths = [p for _, p in self._gm_sfs]
+
+        self._inst_plugins, self._fx_plugins = discover_plugins(self._engine)
+
+        self._updating_ui = True
+        try:
+            self._piano_sf_dd.set_model(Gtk.StringList.new(self._piano_sf_names or ["None"]))
+            if self._active_piano_sf in self._piano_sf_paths:
+                self._piano_sf_dd.set_selected(self._piano_sf_paths.index(self._active_piano_sf))
+            elif self._piano_sf_paths:
+                self._active_piano_sf = self._piano_sf_paths[0]
+                self._piano_sf_dd.set_selected(0)
+                self._engine.set_piano_soundfont(self._active_piano_sf)
+                if not self._active_global_inst:
+                    self._now_badge_lbl.set_text(self._short_sf_name(self._active_piano_sf))
+
+            self._gm_sf_dd.set_model(Gtk.StringList.new(self._gm_sf_names or ["None"]))
+            if self._active_gm_sf in self._gm_sf_paths:
+                self._gm_sf_dd.set_selected(self._gm_sf_paths.index(self._active_gm_sf))
+            elif self._gm_sf_paths:
+                self._active_gm_sf = self._gm_sf_paths[0]
+                self._gm_sf_dd.set_selected(0)
+                self._engine.set_gm_soundfont(self._active_gm_sf)
+
+            self._inst_dd.set_model(
+                Gtk.StringList.new(["Off — Use Studio SoundFonts"] + [p.display_name for p in self._inst_plugins])
+            )
+            if self._active_global_inst:
+                inst_idx = next(
+                    (i for i, e in enumerate(self._inst_plugins) if (e.path, e.plugin_index) == self._active_global_inst),
+                    -1,
+                )
+                self._inst_dd.set_selected(inst_idx + 1 if inst_idx >= 0 else 0)
+
+            self._fx_dd.set_model(
+                Gtk.StringList.new(["Built-in Hadamard FDN Hall"] + [p.display_name for p in self._fx_plugins])
+            )
+            if self._active_master_fx:
+                fx_idx = next(
+                    (i for i, e in enumerate(self._fx_plugins) if (e.path, e.plugin_index) == self._active_master_fx),
+                    -1,
+                )
+                self._fx_dd.set_selected(fx_idx + 1 if fx_idx >= 0 else 0)
+        finally:
+            self._updating_ui = False
+
+        if self._current_midi:
+            self._rebuild_tracks_panel(self._current_midi)
+
+    def _open_user_data_folder(self) -> None:
+        path = get_user_data_dir()
+        os.makedirs(path, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as exc:
+            self._toast(f"Folder: {path} ({exc})")
+
+    def _open_assets_manager_dialog(self) -> Adw.Window:
+        win = Adw.Window(title="Studio Assets & Auto-Setup Manager")
+        win.set_transient_for(self)
+        win.set_modal(True)
+        win.set_default_size(700, 640)
+
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tv.add_top_bar(hb)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_margin_top(14)
+        outer.set_margin_bottom(14)
+        outer.set_margin_start(16)
+        outer.set_margin_end(16)
+
+        # Quick-start banner
+        banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        banner.add_css_class("gv-track-card")
+        banner_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        banner_txt.set_hexpand(True)
+        b_title = Gtk.Label(label="1-Click Starter Pack (SoundFonts + Dragonfly Reverb + Sheet PDF)")
+        b_title.add_css_class("gv-song-title")
+        b_title.set_halign(Gtk.Align.START)
+        b_sub = Gtk.Label(
+            label=f"Downloads free add-ons directly into: {get_user_data_dir()}"
+        )
+        b_sub.add_css_class("gv-song-meta")
+        b_sub.set_halign(Gtk.Align.START)
+        b_sub.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        banner_txt.append(b_title)
+        banner_txt.append(b_sub)
+        banner.append(banner_txt)
+
+        rec_btn = Gtk.Button(label="Install Recommended Pack")
+        rec_btn.add_css_class("suggested-action")
+        banner.append(rec_btn)
+        outer.append(banner)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        scroll.set_child(list_box)
+        outer.append(scroll)
+
+        status_lbl = Gtk.Label(label="Ready — choose any component below or install the Recommended Pack.")
+        status_lbl.add_css_class("gv-song-meta")
+        status_lbl.set_halign(Gtk.Align.START)
+        status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        outer.append(status_lbl)
+
+        prog_bar = Gtk.ProgressBar()
+        prog_bar.set_fraction(0.0)
+        prog_bar.set_visible(False)
+        outer.append(prog_bar)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        open_dir_btn = Gtk.Button(label="Open Downloads Folder")
+        open_dir_btn.connect("clicked", lambda _b: self._open_user_data_folder())
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        cancel_dl_btn = Gtk.Button(label="Cancel Download")
+        cancel_dl_btn.set_sensitive(False)
+        close_btn = Gtk.Button(label="Close")
+        close_btn.connect("clicked", lambda _b: win.close())
+        footer.append(open_dir_btn)
+        footer.append(spacer)
+        footer.append(cancel_dl_btn)
+        footer.append(close_btn)
+        outer.append(footer)
+
+        cat_titles = [
+            ("soundfont", "SOUNDFONTS (PIANO & GENERAL MIDI INSTRUMENTS)"),
+            ("plugin", "VST3 & CLAP AUDIO PLUGINS"),
+            ("sheet", "SHEET MUSIC PDF ENGRAVER"),
+            ("ai_runtime", "AI AUDIO → MIDI ENGINE (MP3 TO MIDI)"),
+            ("ai_model", "AI NEURAL CHECKPOINTS (OPTIONAL HIGHEST ACCURACY)"),
+        ]
+
+        row_controls: Dict[str, Tuple[Gtk.Label, Gtk.Button]] = {}
+        dl_state: Dict[str, object] = {"busy": False, "cancel": None}
+
+        def refresh_badges() -> None:
+            for spec in ASSET_CATALOG:
+                badge, btn = row_controls[spec.key]
+                inst = is_asset_installed(spec.key)
+                if inst:
+                    badge.set_text("Installed")
+                    badge.add_css_class("gv-pedal-active")
+                    btn.set_label("Reinstall" if spec.category != "ai_runtime" else "Installed")
+                    btn.set_sensitive(not bool(dl_state["busy"]) and spec.category != "ai_runtime")
+                else:
+                    badge.set_text("Not Installed")
+                    badge.remove_css_class("gv-pedal-active")
+                    btn.set_label("Download")
+                    btn.set_sensitive(not bool(dl_state["busy"]))
+            any_rec_missing = any(a.recommended and not is_asset_installed(a.key) for a in ASSET_CATALOG)
+            rec_btn.set_sensitive((not bool(dl_state["busy"])) and any_rec_missing)
+            if not any_rec_missing:
+                rec_btn.set_label("Recommended Pack Installed")
+
+        def start_job(title: str, fn: Callable[[Callable[[float, str], None], threading.Event], object]) -> None:
+            if dl_state["busy"]:
+                return
+            cancel_ev = threading.Event()
+            dl_state["busy"] = True
+            dl_state["cancel"] = cancel_ev
+            cancel_dl_btn.set_sensitive(True)
+            prog_bar.set_visible(True)
+            prog_bar.set_fraction(0.02)
+            status_lbl.set_text(f"Starting {title}...")
+            refresh_badges()
+
+            def on_prog(p: float, msg: str) -> None:
+                GLib.idle_add(prog_bar.set_fraction, max(0.0, min(1.0, float(p))))
+                GLib.idle_add(status_lbl.set_text, str(msg))
+
+            def worker() -> None:
+                try:
+                    fn(on_prog, cancel_ev)
+                    GLib.idle_add(on_done, title, None)
+                except Exception as exc:
+                    GLib.idle_add(on_done, title, str(exc))
+
+            def on_done(job_title: str, err: Optional[str]) -> None:
+                dl_state["busy"] = False
+                dl_state["cancel"] = None
+                cancel_dl_btn.set_sensitive(False)
+                self._refresh_soundfonts_and_plugins()
+                refresh_badges()
+                if err:
+                    prog_bar.set_fraction(0.0)
+                    status_lbl.set_text(f"{job_title}: {err}")
+                    self._toast(f"{job_title}: {err}", timeout=5)
+                else:
+                    prog_bar.set_fraction(1.0)
+                    status_lbl.set_text(f"{job_title} ready!")
+                    self._toast(f"{job_title} installed cleanly!", timeout=4)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        for cat_key, cat_hdr in cat_titles:
+            items = [a for a in ASSET_CATALOG if a.category == cat_key]
+            if not items:
+                continue
+            hdr = Gtk.Label(label=cat_hdr)
+            hdr.add_css_class("gv-section-label")
+            hdr.set_halign(Gtk.Align.START)
+            hdr.set_margin_top(4)
+            list_box.append(hdr)
+
+            for spec in items:
+                card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                card.add_css_class("gv-track-card")
+
+                info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info_box.set_hexpand(True)
+                top_line = Gtk.Label(label=f"{spec.name}  •  ~{spec.size_mb} MB  •  {spec.license_name}")
+                top_line.add_css_class("gv-song-title")
+                top_line.set_halign(Gtk.Align.START)
+                desc_line = Gtk.Label(label=spec.description)
+                desc_line.add_css_class("gv-song-meta")
+                desc_line.set_halign(Gtk.Align.START)
+                desc_line.set_wrap(True)
+                info_box.append(top_line)
+                info_box.append(desc_line)
+                card.append(info_box)
+
+                badge = Gtk.Label(label="")
+                badge.add_css_class("gv-stat-pill")
+                btn = Gtk.Button(label="Download")
+                btn.connect(
+                    "clicked",
+                    lambda _b, k=spec.key, nm=spec.name: start_job(
+                        nm, lambda cb, ev, key=k: install_asset(key, progress_cb=cb, cancel_event=ev)
+                    ),
+                )
+                card.append(badge)
+                card.append(btn)
+                list_box.append(card)
+                row_controls[spec.key] = (badge, btn)
+
+        rec_btn.connect(
+            "clicked",
+            lambda _b: start_job("Recommended Pack", lambda cb, ev: install_recommended_pack(cb, ev)),
+        )
+        cancel_dl_btn.connect(
+            "clicked",
+            lambda _b: dl_state["cancel"].set() if isinstance(dl_state.get("cancel"), threading.Event) else None,
+        )
+
+        refresh_badges()
+        tv.set_content(outer)
+        win.set_content(tv)
+        win.present()
+        return win
+
     # ------------------------------------------------------------------ AI Audio Transcriber
     def _open_ai_transcriber_dialog(self, initial_audio_path: Optional[str] = None) -> None:
-        if not (os.path.isfile(AI_PYTHON) and os.path.isfile(AI_WORKER)):
-            self._toast("AI Transcriber environment not found in ai_venv/")
+        if not os.path.isfile(AI_WORKER):
+            self._toast("AI Transcriber worker script missing")
+            return
+        ai_py = resolve_ai_python()
+        if not ai_py:
+            dlg_missing = Adw.AlertDialog(
+                heading="AI Audio-to-MIDI Engine Not Installed Yet",
+                body="Click 'Install AI Engine' to automatically download and configure the neural transcriber (~2.2 GB, auto-detects NVIDIA GPU or CPU).",
+            )
+            dlg_missing.add_response("cancel", "Cancel")
+            dlg_missing.add_response("install", "Open Setup Manager")
+            dlg_missing.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            dlg_missing.connect(
+                "response",
+                lambda _d, resp: self._open_assets_manager_dialog() if resp == "install" else None,
+            )
+            dlg_missing.present(self)
             return
 
         dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
@@ -1605,7 +1911,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         def fetch_gpu() -> None:
             txt = "CPU Mode (Auto)"
             try:
-                out = subprocess.check_output([AI_PYTHON, AI_WORKER, "--gpu-info"], text=True, timeout=6)
+                out = subprocess.check_output([ai_py, AI_WORKER, "--gpu-info"], text=True, timeout=6)
                 info = json.loads(out.strip())
                 ap = info.get("auto_profile") or {}
                 if ap.get("badge_text"):
@@ -1857,7 +2163,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             hw_val = hw_modes[int(hw_dd.get_selected())][1]
 
             cmd = [
-                AI_PYTHON,
+                _get_ai_python(),
                 AI_WORKER,
                 audio_p,
                 out_p,
@@ -1968,8 +2274,22 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         audio_path: Optional[str] = None,
         auto_start: bool = False,
     ) -> None:
-        if not (os.path.isfile(AI_PYTHON) and os.path.isfile(SHEET_WORKER)):
+        if not os.path.isfile(SHEET_WORKER):
             self._toast("Sheet Engraver worker not found")
+            return
+        if not resolve_ai_python():
+            dlg_missing = Adw.AlertDialog(
+                heading="Sheet Music Engraver Needs Setup",
+                body="Click 'Open Setup Manager' to install LilyPond 2.24.4 & the Beat/Score runtime.",
+            )
+            dlg_missing.add_response("cancel", "Cancel")
+            dlg_missing.add_response("install", "Open Setup Manager")
+            dlg_missing.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            dlg_missing.connect(
+                "response",
+                lambda _d, resp: self._open_assets_manager_dialog() if resp == "install" else None,
+            )
+            dlg_missing.present(self)
             return
 
         init_mid = midi_path or (self._current_midi.filepath if self._current_midi else None)
@@ -2131,7 +2451,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 return
             out_p = state["output"] or (os.path.splitext(mid_p)[0] + "_Sheet.pdf")
             cmd = [
-                AI_PYTHON,
+                _get_ai_python(),
                 SHEET_WORKER,
                 mid_p,
                 out_p,

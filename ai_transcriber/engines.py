@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -27,15 +28,33 @@ from .postprocess import (
 from .separator import rms_dbfs, separate_stems_htdemucs_6s, separate_stems_htdemucs_ft
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BYTEDANCE_CKPT = os.path.join(PROJECT_ROOT, "ai_models", "bytedance_piano_F1_0.9677.pth")
-YOURMT3_CKPT = os.path.join(
-    PROJECT_ROOT,
-    "ai_models",
+_BYTEDANCE_REL = "bytedance_piano_F1_0.9677.pth"
+_YOURMT3_REL = os.path.join(
     "mt3",
     "yourmt3",
     "mc13_256_g4_all_v7_mt3f_sqr_rms_moe_wf4_n8k2_silu_rope_rp_b80_ps2",
     "model.ckpt",
 )
+
+
+def _find_ai_model(rel_path: str) -> str:
+    """Resolve an AI checkpoint from PROJECT_ROOT/ai_models or per-user downloads."""
+    local_p = os.path.join(PROJECT_ROOT, "ai_models", rel_path)
+    if os.path.isfile(local_p):
+        return local_p
+    override = os.environ.get("GRANDVIRTUOSO_DATA_DIR")
+    if override:
+        user_data = os.path.abspath(override)
+    elif sys.platform == "win32":
+        user_data = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "GrandVirtuoso")
+    else:
+        user_data = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "grandvirtuoso")
+    user_p = os.path.join(user_data, "ai_models", rel_path)
+    return user_p if os.path.isfile(user_p) else local_p
+
+
+BYTEDANCE_CKPT = _find_ai_model(_BYTEDANCE_REL)
+YOURMT3_CKPT = _find_ai_model(_YOURMT3_REL)
 
 
 def _pick_device(requested: str):
@@ -148,8 +167,11 @@ def transcribe_bytedance(
     import soxr
     from piano_transcription_inference import PianoTranscription
 
-    if not os.path.isfile(BYTEDANCE_CKPT):
-        raise FileNotFoundError(f"ByteDance checkpoint missing: {BYTEDANCE_CKPT}")
+    ckpt_path = _find_ai_model(_BYTEDANCE_REL)
+    if not os.path.isfile(ckpt_path):
+        raise FileNotFoundError(
+            f"ByteDance checkpoint missing: {ckpt_path}. Download it via GrandVirtuoso -> Get Add-ons."
+        )
 
     profile = resolve_compute_profile(device)
     bd_dev = "cuda" if profile["backend"] in ("cuda", "rocm") else "cpu"
@@ -160,12 +182,12 @@ def transcribe_bytedance(
         mono_16k = np.ascontiguousarray(mono, dtype=np.float32)
 
     try:
-        transcriptor = PianoTranscription(device=bd_dev, checkpoint_path=BYTEDANCE_CKPT)
+        transcriptor = PianoTranscription(device=bd_dev, checkpoint_path=ckpt_path)
         res = transcriptor.transcribe(mono_16k, None)
     except Exception:
         if bd_dev != "cpu":
             clear_accelerator_cache(profile["backend"])
-            transcriptor = PianoTranscription(device="cpu", checkpoint_path=BYTEDANCE_CKPT)
+            transcriptor = PianoTranscription(device="cpu", checkpoint_path=ckpt_path)
             res = transcriptor.transcribe(mono_16k, None)
         else:
             raise
@@ -695,11 +717,14 @@ def _load_yourmt3_bundle(profile: Dict[str, object]):
     from mt3_infer.models.yourmt3.utils.task_manager import TaskManager
     from mt3_infer.models.yourmt3.utils.utils import create_inverse_vocab
 
-    if not os.path.isfile(YOURMT3_CKPT):
-        raise FileNotFoundError(f"YourMT3+ checkpoint missing: {YOURMT3_CKPT}")
+    ymt_ckpt = _find_ai_model(_YOURMT3_REL)
+    if not os.path.isfile(ymt_ckpt):
+        raise FileNotFoundError(
+            f"YourMT3+ checkpoint missing: {ymt_ckpt}. Download it via GrandVirtuoso -> Get Add-ons."
+        )
 
     with _checkpoint_unpickling_module_alias():
-        ckpt = torch.load(YOURMT3_CKPT, map_location="cpu", weights_only=False)
+        ckpt = torch.load(ymt_ckpt, map_location="cpu", weights_only=False)
 
     hp = ckpt["hyper_parameters"]
     tm = TaskManager(task_name="mc13_full_plus_256")
@@ -1059,7 +1084,7 @@ def transcribe_multi_instrument(
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
     """Transcribe full multi-instrument mix (Ultra-Studio Stem + YourMT3+ MoE, Demucs fallback)."""
-    if os.path.isfile(YOURMT3_CKPT):
+    if os.path.isfile(_find_ai_model(_YOURMT3_REL)):
         stems = transcribe_ultra_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
         if stems:
             return stems
