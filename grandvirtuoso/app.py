@@ -2352,6 +2352,101 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         out_row.append(choose_out_btn)
         box.append(out_row)
 
+        detected_lbl = Gtk.Label(label="")
+        detected_lbl.add_css_class("gv-song-meta")
+        detected_lbl.set_halign(Gtk.Align.START)
+        detected_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        detected_lbl.set_visible(False)
+        box.append(detected_lbl)
+
+        # Tempo, Key & Page Range controls (spin/dropdown created early so inspector can update preview)
+        bpm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        auto_bpm_sw = Gtk.Switch(active=True)
+        auto_bpm_lbl = Gtk.Label(label="Auto Tempo (BPM from score)")
+        auto_bpm_lbl.set_hexpand(True)
+        auto_bpm_lbl.set_halign(Gtk.Align.START)
+        bpm_spin = Gtk.SpinButton.new_with_range(30, 260, 1)
+        bpm_spin.set_value(100)
+        bpm_spin.set_sensitive(False)
+        auto_bpm_sw.connect("notify::active", lambda sw, _p: bpm_spin.set_sensitive(not sw.get_active()))
+        bpm_row.append(auto_bpm_lbl)
+        bpm_row.append(auto_bpm_sw)
+        bpm_row.append(bpm_spin)
+        box.append(bpm_row)
+
+        key_choices = [
+            "Auto (From Score)",
+            "C Major", "G Major", "D Major", "A Major", "E Major", "B Major", "F# Major",
+            "F Major", "Bb Major", "Eb Major", "Ab Major", "Db Major", "Gb Major",
+            "A Minor", "E Minor", "B Minor", "F# Minor", "C# Minor", "G# Minor",
+            "D Minor", "G Minor", "C Minor", "F Minor", "Bb Minor", "Eb Minor",
+        ]
+        key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        key_lbl = Gtk.Label(label="Key Signature")
+        key_lbl.set_hexpand(True)
+        key_lbl.set_halign(Gtk.Align.START)
+        key_dd = Gtk.DropDown.new_from_strings(key_choices)
+        key_row.append(key_lbl)
+        key_row.append(key_dd)
+        box.append(key_row)
+
+        pages_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pages_lbl = Gtk.Label(label="Pages (blank = All, or e.g. 1-4)")
+        pages_lbl.set_hexpand(True)
+        pages_lbl.set_halign(Gtk.Align.START)
+        pages_entry = Gtk.Entry()
+        pages_entry.set_placeholder_text("All")
+        pages_entry.set_width_chars(10)
+        pages_row.append(pages_lbl)
+        pages_row.append(pages_entry)
+        box.append(pages_row)
+
+        def inspect_sheet(sheet_path: str) -> None:
+            GLib.idle_add(detected_lbl.set_visible, True)
+            GLib.idle_add(detected_lbl.set_text, "Inspecting printed tempo, key & meter...")
+
+            def _bg() -> None:
+                parts_txt: List[str] = []
+                det_bpm: Optional[float] = None
+                try:
+                    out = subprocess.check_output(
+                        [_get_omr_python(), OMR_WORKER, "--inspect-sheet", sheet_path],
+                        text=True,
+                        timeout=12,
+                    )
+                    info = json.loads(out.strip().splitlines()[-1])
+                    if info.get("bpm"):
+                        det_bpm = float(info["bpm"])
+                        parts_txt.append(f"{det_bpm:g} BPM")
+                    if info.get("key_label"):
+                        parts_txt.append(str(info["key_label"]))
+                    elif info.get("key_mode"):
+                        parts_txt.append(f"Mode: {str(info['key_mode']).title()}")
+                    if info.get("time_sig"):
+                        parts_txt.append(str(info["time_sig"]))
+                    if info.get("total_pages"):
+                        pg_n = int(info["total_pages"])
+                        parts_txt.append(f"{pg_n} page{'s' if pg_n != 1 else ''}")
+                except Exception:
+                    pass
+
+                def _apply() -> None:
+                    if det_bpm is not None and auto_bpm_sw.get_active():
+                        bpm_spin.set_value(det_bpm)
+                    if parts_txt:
+                        suffix = "" if det_bpm is not None else " (no printed BPM — adjust manually if needed)"
+                        detected_lbl.set_text("Detected: " + " • ".join(parts_txt) + suffix)
+                    else:
+                        detected_lbl.set_text("No printed tempo/key metadata detected (adjust manually if needed)")
+                    detected_lbl.set_visible(True)
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        if initial_pdf_path and os.path.isfile(initial_pdf_path):
+            inspect_sheet(initial_pdf_path)
+
         def on_pick_sheet(_b: Gtk.Button) -> None:
             fd = Gtk.FileDialog(title="Select Sheet Music PDF or Image")
             flt = Gtk.FileFilter()
@@ -2371,6 +2466,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                         in_lbl.set_text(os.path.basename(p))
                         state["output"] = os.path.splitext(p)[0] + "_OMR.mid"
                         out_lbl.set_text(os.path.basename(state["output"]))
+                        inspect_sheet(p)
                 except GLib.Error:
                     pass
 
@@ -2397,32 +2493,6 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         choose_in_btn.connect("clicked", on_pick_sheet)
         choose_out_btn.connect("clicked", on_pick_out)
-
-        # Tempo & Page Range row
-        bpm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        auto_bpm_sw = Gtk.Switch(active=True)
-        auto_bpm_lbl = Gtk.Label(label="Auto Tempo (BPM)")
-        auto_bpm_lbl.set_hexpand(True)
-        auto_bpm_lbl.set_halign(Gtk.Align.START)
-        bpm_spin = Gtk.SpinButton.new_with_range(40, 220, 2)
-        bpm_spin.set_value(100)
-        bpm_spin.set_sensitive(False)
-        auto_bpm_sw.connect("notify::active", lambda sw, _p: bpm_spin.set_sensitive(not sw.get_active()))
-        bpm_row.append(auto_bpm_lbl)
-        bpm_row.append(auto_bpm_sw)
-        bpm_row.append(bpm_spin)
-        box.append(bpm_row)
-
-        pages_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        pages_lbl = Gtk.Label(label="Pages (blank = All, or e.g. 1-4)")
-        pages_lbl.set_hexpand(True)
-        pages_lbl.set_halign(Gtk.Align.START)
-        pages_entry = Gtk.Entry()
-        pages_entry.set_placeholder_text("All")
-        pages_entry.set_width_chars(10)
-        pages_row.append(pages_lbl)
-        pages_row.append(pages_entry)
-        box.append(pages_row)
 
         hw_modes = [
             ("Auto (GPU if available, else CPU)", "auto"),
@@ -2494,6 +2564,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ]
             if not auto_bpm_sw.get_active():
                 cmd.extend(["--bpm", str(int(bpm_spin.get_value()))])
+            k_sel = int(key_dd.get_selected())
+            if k_sel > 0:
+                cmd.extend(["--key", key_choices[k_sel]])
             pg = pages_entry.get_text().strip()
             if pg:
                 cmd.extend(["--pages", pg])
@@ -2558,8 +2631,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 notes_n = summary.get("notes", 0)
                 bars_n = summary.get("measures", 0)
                 sec = summary.get("elapsed_sec", 0.0)
+                key_disp = summary.get("key_label") or summary.get("key", "")
+                bpm_disp = summary.get("bpm", "")
                 self.open_external_files([mid_path])
-                self._toast(f"PDF → MIDI: {notes_n} notes, {bars_n} bars in {sec}s", timeout=5)
+                self._toast(
+                    f"PDF → MIDI: {notes_n} notes, {bars_n} bars ({key_disp}, {bpm_disp} BPM) in {sec}s",
+                    timeout=5,
+                )
 
             def on_fail(err: str) -> None:
                 run_btn.set_sensitive(True)
