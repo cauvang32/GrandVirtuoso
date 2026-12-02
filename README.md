@@ -243,8 +243,8 @@ python3 tests/verify_v2.py
 
 CI/CD via [.github/workflows/build.yml](.github/workflows/build.yml) automatically builds `GrandVirtuoso-Linux-x86_64.AppImage` and `GrandVirtuoso-Windows-x64.zip` on every push to `main` (available under **Actions → Artifacts**), and publishes a public GitHub Release when a `v*` tag is pushed:
 ```bash
-git tag -a v2.0.1 -m "GrandVirtuoso Studio v2.0.1"
-git push origin v2.0.1
+git tag -a v2.0.2 -m "GrandVirtuoso Studio v2.0.2"
+git push origin v2.0.2
 ```
 
 ---

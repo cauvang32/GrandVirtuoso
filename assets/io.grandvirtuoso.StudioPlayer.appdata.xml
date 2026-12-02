@@ -15,6 +15,11 @@
   <launchable type="desktop-id">io.grandvirtuoso.StudioPlayer.desktop</launchable>
   <url type="homepage">https://github.com/cauvang32/GrandVirtuoso</url>
   <releases>
+    <release version="2.0.2" date="2026-12-02">
+      <description>
+        <p>FL Studio-style Multi-Track Instrument Lanes &amp; Channel Rack (Split View, FL Lanes, Waterfall), real-time per-track Volume/GM Instrument Swapper/FL Studio stem .mid export, and high-accuracy 18-instrument Auto-Detect song recreation with CQT spectral pitch verification, 8192-STFT harmonic sub-bass tracking, per-piece drum rescue, and acoustic timbre sharpening.</p>
+      </description>
+    </release>
     <release version="2.0.1" date="2026-12-02">
       <description>
         <p>Full-Song Piano Cover and Single-Instrument Arranger (zero dead silence), upgraded 300 DPI PDF-to-MIDI with printed BPM and Major/Minor key recognition, Studio Tools menu, and persistent Recent MIDI History sidebar.</p>
