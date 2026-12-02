@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import struct
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 TRACK_COLORS = [
@@ -17,6 +17,14 @@ TRACK_COLORS = [
     "#FFA94D",  # Amber
     "#4DD0E1",  # Cyan
     "#F48FB1",  # Rose
+    "#8CE99A",  # Mint Lime
+    "#748FFC",  # Sky Indigo
+    "#FF922B",  # Tangerine
+    "#E599F7",  # Magenta Orchid
+    "#38D9A9",  # Seafoam Teal
+    "#FFD43B",  # Saffron Yellow
+    "#9775FA",  # Electric Lavender
+    "#FF6B6B",  # Crimson Peach
 ]
 
 GM_INSTRUMENTS = [
@@ -99,6 +107,8 @@ class ParsedMidi:
     tracks: List[TrackInfo]
     has_explicit_time_sig: bool = False
     key_sig: Optional[Tuple[int, int]] = None
+    tempo_events: List[Tuple[int, int]] = field(default_factory=list)
+    timesig_events: List[Tuple[int, int, int]] = field(default_factory=list)
 
 
 def _decode_text(raw: bytes) -> str:
@@ -409,4 +419,6 @@ def parse_midi(filepath: str) -> ParsedMidi:
         tracks=tracks,
         has_explicit_time_sig=has_explicit_time_sig,
         key_sig=first_ks,
+        tempo_events=tempo_points,
+        timesig_events=[(t, n, d) for t, (n, d) in ts_points],
     )

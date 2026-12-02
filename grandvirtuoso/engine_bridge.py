@@ -367,6 +367,10 @@ class EngineBridge:
 
         L.gv_set_track_mute.argtypes = [vp, ctypes.c_int, ctypes.c_int]
         L.gv_set_track_solo.argtypes = [vp, ctypes.c_int, ctypes.c_int]
+        if hasattr(L, "gv_set_track_gain"):
+            L.gv_set_track_gain.argtypes = [vp, ctypes.c_int, ctypes.c_float]
+        if hasattr(L, "gv_set_track_program"):
+            L.gv_set_track_program.argtypes = [vp, ctypes.c_int, ctypes.c_int]
         L.gv_clear_track_states.argtypes = [vp]
 
         L.gv_set_dsp_params.argtypes = [vp, ctypes.POINTER(GvDspParams)]
@@ -522,6 +526,14 @@ class EngineBridge:
 
     def set_track_solo(self, track: int, soloed: bool) -> None:
         self._lib.gv_set_track_solo(self._ctx, int(track), 1 if soloed else 0)
+
+    def set_track_gain(self, track: int, gain: float) -> None:
+        if hasattr(self._lib, "gv_set_track_gain"):
+            self._lib.gv_set_track_gain(self._ctx, int(track), float(gain))
+
+    def set_track_program(self, track: int, program: int) -> None:
+        if hasattr(self._lib, "gv_set_track_program"):
+            self._lib.gv_set_track_program(self._ctx, int(track), int(program))
 
     def clear_track_states(self) -> None:
         self._lib.gv_clear_track_states(self._ctx)

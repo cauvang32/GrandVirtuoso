@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import mido
 import numpy as np
@@ -387,14 +387,21 @@ def reconstruct_velocities_from_audio(
     stems: List[StemTranscription],
     audio_stereo: np.ndarray,
     sr: int,
+    mix_ref_db: Optional[float] = None,
+    stem_rms_db: Optional[float] = None,
 ) -> None:
-    """Reconstruct expressive MIDI note velocities from STFT harmonic/drum onset energy."""
+    """Reconstruct expressive MIDI note velocities from STFT onset energy and optional mix-level scaling."""
     if not stems or audio_stereo.size == 0 or sr <= 0:
         return
     if not any(st.notes for st in stems):
         return
 
     import librosa
+
+    mix_scale = 1.0
+    if mix_ref_db is not None and stem_rms_db is not None:
+        rel_db = float(stem_rms_db) - float(mix_ref_db)
+        mix_scale = max(0.72, min(1.12, 1.0 + (rel_db + 7.5) * 0.022))
 
     mono = (
         0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
@@ -438,7 +445,9 @@ def reconstruct_velocities_from_audio(
                     b0, b1 = snare_b0, snare_b1
                 energy = float(np.max(mag[b0:b1, f0:f1]))
                 raw_dbs[idx] = 20.0 * math.log10(max(1e-6, energy))
-            vels = _norm_db_to_vel(raw_dbs, 52, 118, default_frac=0.68)
+            lo_d = max(48, min(72, int(round(52 * mix_scale))))
+            hi_d = max(lo_d + 20, min(122, int(round(118 * mix_scale))))
+            vels = _norm_db_to_vel(raw_dbs, lo_d, hi_d, default_frac=0.68)
         else:
             for idx, n in enumerate(st.notes):
                 f0_frame = max(0, min(n_frames - 1, int(round(n.start * frames_per_sec))))
@@ -456,11 +465,13 @@ def reconstruct_velocities_from_audio(
                 raw_dbs[idx] = 20.0 * math.log10(max(1e-6, total_e))
 
             if 32 <= st.program <= 39:
-                lo_v, hi_v = 64, 108
+                base_lo, base_hi, cap_hi = 64, 108, 114
             elif (16 <= st.program <= 23) or (40 <= st.program <= 55) or (88 <= st.program <= 95):
-                lo_v, hi_v = 42, 86
+                base_lo, base_hi, cap_hi = 42, 86, 94
             else:
-                lo_v, hi_v = 48, 112
+                base_lo, base_hi, cap_hi = 48, 112, 118
+            lo_v = max(32, min(80, int(round(base_lo * mix_scale))))
+            hi_v = max(lo_v + 18, min(cap_hi, int(round(base_hi * mix_scale))))
             vels = _norm_db_to_vel(raw_dbs, lo_v, hi_v, default_frac=0.65)
 
         for n, v in zip(st.notes, vels):

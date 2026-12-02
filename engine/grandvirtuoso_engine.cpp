@@ -309,9 +309,16 @@ struct PluginRoutingProxy {
     GvDspParams dsp_params{};
     std::array<bool, GV_MAX_TRACKS> track_mute{};
     std::array<bool, GV_MAX_TRACKS> track_solo{};
+    std::array<float, GV_MAX_TRACKS> track_gain{};
+    std::array<int, GV_MAX_TRACKS> track_program{};
     bool any_solo = false;
     PluginSlot* global_inst = nullptr;
     std::vector<TrackPluginEntry>* track_insts = nullptr;
+
+    PluginRoutingProxy() {
+        track_gain.fill(1.0f);
+        track_program.fill(-1);
+    }
 
     PluginSlot* resolve_slot(int32_t track, uint8_t ch) const {
         if (track >= 0 && track_insts) {
@@ -332,6 +339,16 @@ struct PluginRoutingProxy {
         if (track_mute[track]) return false;
         if (any_solo && !track_solo[track]) return false;
         return true;
+    }
+
+    float get_track_gain(int32_t track) const {
+        if (track < 0 || track >= GV_MAX_TRACKS) return 1.0f;
+        return track_gain[track];
+    }
+
+    int get_track_program(int32_t track, uint8_t ch) const {
+        if (ch == 9 || track < 0 || track >= GV_MAX_TRACKS) return -1;
+        return track_program[track];
     }
 };
 
@@ -363,6 +380,8 @@ struct GvEngine {
 
     std::array<bool, GV_MAX_TRACKS> track_mute{};
     std::array<bool, GV_MAX_TRACKS> track_solo{};
+    std::array<float, GV_MAX_TRACKS> track_gain{};
+    std::array<int, GV_MAX_TRACKS> track_program{};
     bool any_solo = false;
 
     GvDspParams dsp_params{};
@@ -381,6 +400,8 @@ static PluginRoutingProxy make_proxy(GvEngine* eng) {
     p.dsp_params = eng->dsp_params;
     p.track_mute = eng->track_mute;
     p.track_solo = eng->track_solo;
+    p.track_gain = eng->track_gain;
+    p.track_program = eng->track_program;
     p.any_solo = eng->any_solo;
     p.global_inst = &eng->global_inst;
     p.track_insts = &eng->track_insts;
@@ -402,10 +423,25 @@ static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const G
                 if (ch == 9 && proxy.force_piano && !slot) return;
                 if (!proxy.is_track_audible(ev.track)) return;
 
+                float tgain = proxy.get_track_gain(ev.track);
+                if (tgain <= 0.005f) return;
+
+                int ov_prog = proxy.get_track_program(ev.track, ch);
+                if (ov_prog >= 0) {
+                    uint8_t ov = static_cast<uint8_t>(ov_prog & 0x7F);
+                    if (!seq.ch_has_prog[ch] || seq.ch_prog[ch] != ov) {
+                        seq.ch_prog[ch] = ov;
+                        seq.ch_has_prog[ch] = true;
+                        sess.route_channel(ch, ov, seq.ch_bank[ch], true, proxy.force_piano);
+                    }
+                }
+
                 int tr = (ch == 9) ? 0 : proxy.transpose;
                 int sp = std::clamp(static_cast<int>(pitch) + tr, 0, 127);
                 uint8_t shaped_vel = apply_velocity_curve(
                     raw_vel, proxy.dsp_params.velocity_curve, proxy.dsp_params.humanize, seq.rng_state);
+                int gained = static_cast<int>(std::lround(static_cast<float>(shaped_vel) * tgain));
+                shaped_vel = static_cast<uint8_t>(std::clamp(gained, 1, 127));
 
                 if (slot) {
                     slot->push_note_on(ch, static_cast<uint8_t>(sp), shaped_vel);
@@ -495,6 +531,10 @@ static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const G
         }
         case 0xC0: {
             uint8_t prog = ev.d1 & 0x7F;
+            int ov_prog = proxy.get_track_program(ev.track, ch);
+            if (ov_prog >= 0) {
+                prog = static_cast<uint8_t>(ov_prog & 0x7F);
+            }
             seq.ch_prog[ch] = prog;
             seq.ch_has_prog[ch] = true;
             sess.route_channel(ch, prog, seq.ch_bank[ch], true, proxy.force_piano);
@@ -736,6 +776,8 @@ GV_API void* gv_create() {
     eng->dsp_params.velocity_curve = 0;
     eng->dsp_params.humanize = 0.15f;
     eng->live_dsp.set_params(eng->dsp_params);
+    eng->track_gain.fill(1.0f);
+    eng->track_program.fill(-1);
     eng->seq.reset_channels(eng->live_sess, eng->force_piano);
 
     eng->audio_thread = std::thread(audio_thread_main, eng);
@@ -1053,12 +1095,44 @@ GV_API void gv_set_track_solo(void* ctx, int track, int soloed) {
     eng->any_solo = any;
 }
 
+GV_API void gv_set_track_gain(void* ctx, int track, float gain) {
+    if (!ctx || track < 0 || track >= GV_MAX_TRACKS) return;
+    auto* eng = static_cast<GvEngine*>(ctx);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    eng->track_gain[track] = std::clamp(gain, 0.0f, 2.0f);
+}
+
+GV_API void gv_set_track_program(void* ctx, int track, int program) {
+    if (!ctx || track < 0 || track >= GV_MAX_TRACKS) return;
+    auto* eng = static_cast<GvEngine*>(ctx);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    int ov = (program >= 0 && program <= 127) ? program : -1;
+    eng->track_program[track] = ov;
+
+    // Immediately re-route any non-drum MIDI channel associated with this track
+    if (ov >= 0) {
+        std::array<bool, GV_MIDI_CHANNELS> routed{};
+        uint8_t prog_u8 = static_cast<uint8_t>(ov & 0x7F);
+        for (const auto& ev : eng->seq.events) {
+            if (ev.track != track) continue;
+            uint8_t ch = ev.status & 0x0F;
+            if (ch == 9 || ch >= GV_MIDI_CHANNELS || routed[ch]) continue;
+            routed[ch] = true;
+            eng->seq.ch_prog[ch] = prog_u8;
+            eng->seq.ch_has_prog[ch] = true;
+            eng->live_sess.route_channel(ch, prog_u8, eng->seq.ch_bank[ch], true, eng->force_piano);
+        }
+    }
+}
+
 GV_API void gv_clear_track_states(void* ctx) {
     if (!ctx) return;
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->track_mute.fill(false);
     eng->track_solo.fill(false);
+    eng->track_gain.fill(1.0f);
+    eng->track_program.fill(-1);
     eng->any_solo = false;
 }
 
@@ -1135,6 +1209,8 @@ GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sampl
     bool force_piano = false;
     std::array<bool, GV_MAX_TRACKS> mute_snap{};
     std::array<bool, GV_MAX_TRACKS> solo_snap{};
+    std::array<float, GV_MAX_TRACKS> gain_snap{};
+    std::array<int, GV_MAX_TRACKS> prog_snap{};
     bool any_solo = false;
 
     struct SlotSpec {
@@ -1159,6 +1235,8 @@ GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sampl
         force_piano = eng->force_piano;
         mute_snap = eng->track_mute;
         solo_snap = eng->track_solo;
+        gain_snap = eng->track_gain;
+        prog_snap = eng->track_program;
         any_solo = eng->any_solo;
 
         if (eng->master_fx.is_loaded()) {
@@ -1219,6 +1297,8 @@ GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sampl
     proxy.dsp_params = params;
     proxy.track_mute = mute_snap;
     proxy.track_solo = solo_snap;
+    proxy.track_gain = gain_snap;
+    proxy.track_program = prog_snap;
     proxy.any_solo = any_solo;
     proxy.global_inst = &off_global_inst;
     proxy.track_insts = &off_track_insts;

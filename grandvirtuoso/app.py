@@ -38,7 +38,13 @@ from .engine_bridge import (  # noqa: E402
     save_user_settings,
 )
 from .humanizer import HumanizeConfig, humanize_midi_events  # noqa: E402
-from .midi_parser import ParsedMidi, parse_midi  # noqa: E402
+from .midi_export import (  # noqa: E402
+    export_all_tracks_midi,
+    export_full_mix_midi,
+    export_single_track_midi,
+)
+from .midi_parser import GM_INSTRUMENTS, ParsedMidi, parse_midi  # noqa: E402
+from .multitrack_view import MultiTrackTimeline  # noqa: E402
 from .piano_visualizer import PianoVisualizer, StereoVuMeter  # noqa: E402
 
 STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.css")
@@ -131,6 +137,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._transpose = 0
         self._muted_tracks: set[int] = set()
         self._solo_tracks: set[int] = set()
+        self._track_gains: Dict[int, float] = {}
+        self._track_programs: Dict[int, int] = {}
+        self._selected_track: Optional[int] = None
+        self._view_mode: str = "split"
+        self._track_card_widgets: Dict[int, dict] = {}
 
         self._updating_ui = False
         self._slider_updaters: Dict[str, Tuple[Gtk.Scale, Gtk.Label, Callable[[float], str]]] = {}
@@ -242,6 +253,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("pdf-omr", lambda: self._open_pdf_omr_dialog()),
             ("sheet-pdf", lambda: self._open_sheet_pdf_dialog()),
             ("export-audio", lambda: self._on_export_clicked(None)),
+            ("export-stems-midi", lambda: self._on_export_all_tracks_midi()),
+            ("export-mix-midi", lambda: self._on_export_full_mix_midi()),
             ("assets-manager", lambda: self._open_assets_manager_dialog()),
             ("add-folder", lambda: self._on_add_folder_clicked(None)),
             ("load-sf", lambda: self._on_load_custom_sf_clicked(None)),
@@ -263,7 +276,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         sec_export = Gio.Menu()
         sec_export.append("Export Studio Audio (WAV / FLAC / MP3)...", "win.export-audio")
-        menu.append_section("Audio Export", sec_export)
+        sec_export.append("Export All Separated Tracks (FL Studio Folder)...", "win.export-stems-midi")
+        sec_export.append("Save Customized Mix as MIDI...", "win.export-mix-midi")
+        menu.append_section("Audio & Stem Export", sec_export)
 
         sec_addons = Gio.Menu()
         sec_addons.append("Get Add-ons (SoundFonts, VST, AI)...", "win.assets-manager")
@@ -345,12 +360,34 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         center_vbox.set_vexpand(True)
         main_hbox.append(center_vbox)
 
+        self._multitrack = MultiTrackTimeline(
+            on_seek=self._on_timeline_seek,
+            on_toggle_mute=self._toggle_track_mute,
+            on_toggle_solo=self._toggle_track_solo,
+            on_set_gain=self._set_track_gain,
+            on_select_track=self._select_track,
+            on_reset_mix=self._reset_track_mix,
+            on_export_all_tracks=self._on_export_all_tracks_midi,
+        )
         self._visualizer = PianoVisualizer(
             on_note_on=self._engine.live_note_on,
             on_note_off=self._engine.live_note_off,
         )
-        center_vbox.append(self._visualizer)
+
+        self._center_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self._center_paned.set_hexpand(True)
+        self._center_paned.set_vexpand(True)
+        self._center_paned.set_resize_start_child(True)
+        self._center_paned.set_resize_end_child(True)
+        self._center_paned.set_shrink_start_child(False)
+        self._center_paned.set_shrink_end_child(False)
+        self._center_paned.set_position(320)
+        self._center_paned.set_start_child(self._multitrack)
+        self._center_paned.set_end_child(self._visualizer)
+
+        center_vbox.append(self._center_paned)
         center_vbox.append(self._build_info_strip())
+        self._set_view_mode("split")
 
         self._inspector_box = self._build_inspector_panel()
         main_hbox.append(self._inspector_box)
@@ -467,6 +504,27 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
         strip.append(spacer)
+
+        view_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        view_box.add_css_class("linked")
+        view_box.add_css_class("gv-view-switcher")
+        self._view_split_btn = Gtk.ToggleButton(label="Split View", active=True)
+        self._view_split_btn.set_tooltip_text("FL Studio Instrument Lanes + Falling Piano Waterfall")
+        self._view_mt_btn = Gtk.ToggleButton(label="FL Lanes")
+        self._view_mt_btn.set_group(self._view_split_btn)
+        self._view_mt_btn.set_tooltip_text("Full FL Studio Multi-Track Instrument Lanes")
+        self._view_wf_btn = Gtk.ToggleButton(label="Waterfall")
+        self._view_wf_btn.set_group(self._view_split_btn)
+        self._view_wf_btn.set_tooltip_text("Classic Piano Waterfall Only")
+
+        self._view_split_btn.connect("toggled", self._on_view_mode_btn, "split")
+        self._view_mt_btn.connect("toggled", self._on_view_mode_btn, "multitrack")
+        self._view_wf_btn.connect("toggled", self._on_view_mode_btn, "waterfall")
+
+        view_box.append(self._view_split_btn)
+        view_box.append(self._view_mt_btn)
+        view_box.append(self._view_wf_btn)
+        strip.append(view_box)
 
         hint = Gtk.Label(label="Click keys to audition")
         hint.add_css_class("gv-song-meta")
@@ -1208,6 +1266,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._clear_ab_loop(silent=True)
         self._muted_tracks.clear()
         self._solo_tracks.clear()
+        self._track_gains.clear()
+        self._track_programs.clear()
+        self._selected_track = None
         for t_idx in list(self._track_plugins.keys()):
             self._engine.set_track_plugin(t_idx, "", 0)
         self._track_plugins.clear()
@@ -1215,7 +1276,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._engine.clear_track_states()
         self._reload_events_with_humanizer(preserve_pos=False)
         self._visualizer.set_midi_data(parsed.notes, parsed.bar_times, parsed.tracks)
+        self._multitrack.set_midi_data(parsed)
+        self._sync_track_visuals()
         self._rebuild_tracks_panel(parsed)
+
+        if len(parsed.tracks) >= 3:
+            if self._view_mode == "waterfall":
+                self._set_view_mode("split")
+        elif self._view_mode != "multitrack":
+            self._set_view_mode("waterfall")
 
         self._now_title_lbl.set_text(parsed.title)
         self._bpm_pill.set_text(f"{parsed.initial_bpm:.0f} BPM")
@@ -1238,7 +1307,45 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             return
         self._load_song_path(self._library[idx].filepath, autoplay=autoplay)
 
+    def _on_view_mode_btn(self, btn: Gtk.ToggleButton, mode: str) -> None:
+        if self._updating_ui or not btn.get_active():
+            return
+        self._set_view_mode(mode)
+
+    def _set_view_mode(self, mode: str) -> None:
+        if mode not in ("split", "multitrack", "waterfall"):
+            mode = "split"
+        self._view_mode = mode
+        if hasattr(self, "_multitrack"):
+            self._multitrack.set_visible(mode in ("split", "multitrack"))
+        if hasattr(self, "_visualizer"):
+            self._visualizer.set_visible(mode in ("split", "waterfall"))
+        if hasattr(self, "_view_split_btn"):
+            prev = self._updating_ui
+            self._updating_ui = True
+            try:
+                self._view_split_btn.set_active(mode == "split")
+                self._view_mt_btn.set_active(mode == "multitrack")
+                self._view_wf_btn.set_active(mode == "waterfall")
+            finally:
+                self._updating_ui = prev
+
+    def _on_timeline_seek(self, sec: float) -> None:
+        if not self._current_midi:
+            return
+        clamped = max(0.0, min(self._current_midi.duration_sec, float(sec)))
+        self._engine.seek(clamped)
+        self._elapsed_lbl.set_text(fmt_time(clamped))
+
+    def _sync_track_visuals(self) -> None:
+        self._visualizer.set_track_states(self._muted_tracks, self._solo_tracks)
+        self._multitrack.set_track_states(
+            self._muted_tracks, self._solo_tracks, self._track_gains, self._track_programs
+        )
+        self._multitrack.set_selected_track(self._selected_track)
+
     def _rebuild_tracks_panel(self, parsed: ParsedMidi) -> None:
+        self._track_card_widgets.clear()
         child = self._tracks_box.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -1251,11 +1358,30 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             self._tracks_box.append(lbl)
             return
 
+        # Top FL-Studio batch export & reset actions
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        exp_all_btn = Gtk.Button(label="Export All Tracks (FL)")
+        exp_all_btn.set_hexpand(True)
+        exp_all_btn.add_css_class("suggested-action")
+        exp_all_btn.set_tooltip_text("Export each musical instrument into its own .mid file for FL Studio")
+        exp_all_btn.connect("clicked", lambda _b: self._on_export_all_tracks_midi())
+
+        save_mix_btn = Gtk.Button(label="Save Mix .mid")
+        save_mix_btn.set_tooltip_text("Export customized Mute/Solo/Volume/Instrument mix as a .mid file")
+        save_mix_btn.connect("clicked", lambda _b: self._on_export_full_mix_midi())
+
+        act_row.append(exp_all_btn)
+        act_row.append(save_mix_btn)
+        self._tracks_box.append(act_row)
+
         plugin_labels = ["Auto SoundFont"] + [p.display_name for p in self._inst_plugins]
+        gm_labels = [f"{i:03d} {name}" for i, name in enumerate(GM_INSTRUMENTS)]
 
         for trk in parsed.tracks:
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             outer.add_css_class("gv-track-card")
+            if self._selected_track == trk.index:
+                outer.add_css_class("gv-track-focused")
 
             card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             swatch = Gtk.DrawingArea()
@@ -1272,7 +1398,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             tname.set_halign(Gtk.Align.START)
             tname.set_ellipsize(Pango.EllipsizeMode.END)
 
-            inst_txt = "Grand Piano" if (self._force_piano and trk.channel != 9) else trk.instrument_name
+            eff_prog = self._track_programs.get(trk.index, trk.program)
+            if self._force_piano and trk.channel != 9:
+                inst_txt = "Grand Piano"
+            elif trk.channel != 9 and 0 <= eff_prog < len(GM_INSTRUMENTS):
+                inst_txt = GM_INSTRUMENTS[eff_prog]
+            else:
+                inst_txt = trk.instrument_name
             sub = Gtk.Label(label=f"{inst_txt} • {trk.note_count} notes")
             sub.add_css_class("gv-song-meta")
             sub.set_halign(Gtk.Align.START)
@@ -1281,23 +1413,66 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             info.append(sub)
             card.append(info)
 
-            mute_btn = Gtk.ToggleButton(label="M")
+            mute_btn = Gtk.ToggleButton(label="M", active=(trk.index in self._muted_tracks))
             mute_btn.add_css_class("gv-mute-btn")
             mute_btn.connect("toggled", self._on_track_mute, trk.index)
 
-            solo_btn = Gtk.ToggleButton(label="S")
+            solo_btn = Gtk.ToggleButton(label="S", active=(trk.index in self._solo_tracks))
             solo_btn.add_css_class("gv-solo-btn")
             solo_btn.connect("toggled", self._on_track_solo, trk.index)
 
+            exp_trk_btn = Gtk.Button(icon_name="document-save-symbolic")
+            exp_trk_btn.add_css_class("flat")
+            exp_trk_btn.add_css_class("gv-track-export-btn")
+            exp_trk_btn.set_tooltip_text(f"Export {trk.name} as a separate .mid file")
+            exp_trk_btn.connect("clicked", lambda _b, ti=trk.index: self._on_export_single_track_midi(ti))
+
             card.append(mute_btn)
             card.append(solo_btn)
+            card.append(exp_trk_btn)
             outer.append(card)
+
+            # Volume fader row (0%..150%)
+            vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            vol_row.add_css_class("gv-track-vol-row")
+            vol_lbl_cap = Gtk.Label(label="Vol")
+            vol_lbl_cap.add_css_class("gv-song-meta")
+            cur_gain = self._track_gains.get(trk.index, 1.0)
+            gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.5, 0.05)
+            gain_scale.set_draw_value(False)
+            gain_scale.set_hexpand(True)
+            gain_scale.set_value(cur_gain)
+            gain_lbl = Gtk.Label(label=f"{int(round(cur_gain * 100))}%")
+            gain_lbl.add_css_class("gv-slider-value")
+            gain_lbl.set_width_chars(4)
+            gain_scale.connect("value-changed", self._on_track_gain_slider, trk.index)
+            vol_row.append(vol_lbl_cap)
+            vol_row.append(gain_scale)
+            vol_row.append(gain_lbl)
+            outer.append(vol_row)
+
+            # GM Instrument swapper for non-drum tracks
+            if trk.channel != 9:
+                prog_dd = Gtk.DropDown.new_from_strings(gm_labels)
+                prog_dd.set_selected(max(0, min(127, eff_prog)))
+                prog_dd.set_tooltip_text("Swap SoundFont GM instrument for this track")
+                prog_dd.connect("notify::selected", self._on_track_program_selected, trk.index)
+                outer.append(prog_dd)
 
             if self._inst_plugins:
                 plug_dd = Gtk.DropDown.new_from_strings(plugin_labels)
                 plug_dd.connect("notify::selected", self._on_track_plugin_selected, trk.index)
                 outer.append(plug_dd)
 
+            self._track_card_widgets[trk.index] = {
+                "card": outer,
+                "sub": sub,
+                "note_count": trk.note_count,
+                "mute_btn": mute_btn,
+                "solo_btn": solo_btn,
+                "gain_scale": gain_scale,
+                "gain_lbl": gain_lbl,
+            }
             self._tracks_box.append(outer)
 
     def _on_track_plugin_selected(self, dd: Gtk.DropDown, _pspec, trk_idx: int) -> None:
@@ -1327,22 +1502,218 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         cr.fill()
 
     def _on_track_mute(self, btn: Gtk.ToggleButton, trk_idx: int) -> None:
-        m = btn.get_active()
+        if self._updating_ui:
+            return
+        self._set_track_mute(trk_idx, btn.get_active())
+
+    def _toggle_track_mute(self, trk_idx: int) -> None:
+        self._set_track_mute(trk_idx, trk_idx not in self._muted_tracks)
+
+    def _set_track_mute(self, trk_idx: int, m: bool) -> None:
         if m:
             self._muted_tracks.add(trk_idx)
         else:
             self._muted_tracks.discard(trk_idx)
         self._engine.set_track_mute(trk_idx, m)
-        self._visualizer.set_track_states(self._muted_tracks, self._solo_tracks)
+        w = self._track_card_widgets.get(trk_idx)
+        if w and w["mute_btn"].get_active() != m:
+            prev = self._updating_ui
+            self._updating_ui = True
+            try:
+                w["mute_btn"].set_active(m)
+            finally:
+                self._updating_ui = prev
+        self._sync_track_visuals()
 
     def _on_track_solo(self, btn: Gtk.ToggleButton, trk_idx: int) -> None:
-        s = btn.get_active()
+        if self._updating_ui:
+            return
+        self._set_track_solo(trk_idx, btn.get_active())
+
+    def _toggle_track_solo(self, trk_idx: int) -> None:
+        self._set_track_solo(trk_idx, trk_idx not in self._solo_tracks)
+
+    def _set_track_solo(self, trk_idx: int, s: bool) -> None:
         if s:
             self._solo_tracks.add(trk_idx)
         else:
             self._solo_tracks.discard(trk_idx)
         self._engine.set_track_solo(trk_idx, s)
-        self._visualizer.set_track_states(self._muted_tracks, self._solo_tracks)
+        w = self._track_card_widgets.get(trk_idx)
+        if w and w["solo_btn"].get_active() != s:
+            prev = self._updating_ui
+            self._updating_ui = True
+            try:
+                w["solo_btn"].set_active(s)
+            finally:
+                self._updating_ui = prev
+        self._sync_track_visuals()
+
+    def _on_track_gain_slider(self, scale: Gtk.Scale, trk_idx: int) -> None:
+        if self._updating_ui:
+            return
+        self._set_track_gain(trk_idx, float(scale.get_value()))
+
+    def _set_track_gain(self, trk_idx: int, gain: float) -> None:
+        g = max(0.0, min(1.5, float(gain)))
+        self._track_gains[trk_idx] = g
+        self._engine.set_track_gain(trk_idx, g)
+        w = self._track_card_widgets.get(trk_idx)
+        if w:
+            prev = self._updating_ui
+            self._updating_ui = True
+            try:
+                if abs(float(w["gain_scale"].get_value()) - g) > 1e-3:
+                    w["gain_scale"].set_value(g)
+                w["gain_lbl"].set_text(f"{int(round(g * 100))}%")
+            finally:
+                self._updating_ui = prev
+        self._sync_track_visuals()
+
+    def _on_track_program_selected(self, dd: Gtk.DropDown, _pspec, trk_idx: int) -> None:
+        if self._updating_ui:
+            return
+        prog = int(dd.get_selected())
+        self._set_track_program(trk_idx, prog)
+
+    def _set_track_program(self, trk_idx: int, prog: int) -> None:
+        prog = max(0, min(127, int(prog)))
+        self._track_programs[trk_idx] = prog
+        self._engine.set_track_program(trk_idx, prog)
+        w = self._track_card_widgets.get(trk_idx)
+        if w:
+            inst_txt = "Grand Piano" if self._force_piano else GM_INSTRUMENTS[prog]
+            w["sub"].set_text(f"{inst_txt} • {w['note_count']} notes")
+        self._sync_track_visuals()
+
+    def _select_track(self, trk_idx: int) -> None:
+        self._selected_track = None if self._selected_track == trk_idx else trk_idx
+        for idx, w in self._track_card_widgets.items():
+            if idx == self._selected_track:
+                w["card"].add_css_class("gv-track-focused")
+            else:
+                w["card"].remove_css_class("gv-track-focused")
+        self._multitrack.set_selected_track(self._selected_track)
+
+    def _reset_track_mix(self) -> None:
+        for idx in list(self._muted_tracks):
+            self._engine.set_track_mute(idx, False)
+        for idx in list(self._solo_tracks):
+            self._engine.set_track_solo(idx, False)
+        for idx in list(self._track_gains.keys()):
+            self._engine.set_track_gain(idx, 1.0)
+        self._muted_tracks.clear()
+        self._solo_tracks.clear()
+        self._track_gains.clear()
+        prev = self._updating_ui
+        self._updating_ui = True
+        try:
+            for w in self._track_card_widgets.values():
+                w["mute_btn"].set_active(False)
+                w["solo_btn"].set_active(False)
+                w["gain_scale"].set_value(1.0)
+                w["gain_lbl"].set_text("100%")
+        finally:
+            self._updating_ui = prev
+        self._sync_track_visuals()
+        self._toast("Track mixer reset to 100%")
+
+    def _on_export_single_track_midi(self, trk_idx: int) -> None:
+        if not self._current_midi:
+            return
+        trk = next((t for t in self._current_midi.tracks if t.index == trk_idx), None)
+        if not trk:
+            return
+        dlg = Gtk.FileDialog(title=f"Export Separated Track: {trk.name}")
+        base = os.path.splitext(os.path.basename(self._current_midi.filepath))[0]
+        safe_trk = trk.name.replace("/", "_").replace(" ", "_")
+        dlg.set_initial_name(f"{base}_{safe_trk}.mid")
+
+        def on_done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.save_finish(res)
+                if not gf or not gf.get_path():
+                    return
+                out_p = gf.get_path()
+                if not out_p.lower().endswith(".mid"):
+                    out_p += ".mid"
+                n_cnt = export_single_track_midi(
+                    self._current_midi,
+                    trk_idx,
+                    out_p,
+                    gain=self._track_gains.get(trk_idx, 1.0),
+                    program_override=self._track_programs.get(trk_idx),
+                )
+                self._toast(f"Exported {trk.name} ({n_cnt} notes) → {os.path.basename(out_p)}")
+            except GLib.Error:
+                pass
+            except Exception as exc:
+                self._toast(f"Export failed: {exc}")
+
+        dlg.save(self, None, on_done)
+
+    def _on_export_all_tracks_midi(self) -> None:
+        if not self._current_midi or not self._current_midi.tracks:
+            self._toast("Load a multi-track MIDI first before exporting stems")
+            return
+        dlg = Gtk.FileDialog(title="Select Folder to Export All Separated Tracks (FL Studio Ready)")
+
+        def on_done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.select_folder_finish(res)
+                if not gf or not gf.get_path():
+                    return
+                base = os.path.splitext(os.path.basename(self._current_midi.filepath))[0]
+                stem_dir = os.path.join(os.path.realpath(gf.get_path()), f"{base}_Stems")
+                files = export_all_tracks_midi(
+                    self._current_midi,
+                    stem_dir,
+                    track_gains=self._track_gains,
+                    track_programs=self._track_programs,
+                )
+                toast = Adw.Toast.new(f"Exported {len(files)} instrument MIDIs to {os.path.basename(stem_dir)}/")
+                toast.set_timeout(7)
+                toast.set_button_label("Open Folder")
+                toast.connect("button-clicked", lambda _t, p=stem_dir: subprocess.Popen(["xdg-open", p]))
+                self._toast_overlay.add_toast(toast)
+            except GLib.Error:
+                pass
+            except Exception as exc:
+                self._toast(f"Stem export failed: {exc}")
+
+        dlg.select_folder(self, None, on_done)
+
+    def _on_export_full_mix_midi(self) -> None:
+        if not self._current_midi or not self._current_midi.tracks:
+            self._toast("Load a MIDI first before saving customized mix")
+            return
+        dlg = Gtk.FileDialog(title="Save Customized Mix as MIDI")
+        base = os.path.splitext(os.path.basename(self._current_midi.filepath))[0]
+        dlg.set_initial_name(f"{base}_Mix.mid")
+
+        def on_done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gf = d.save_finish(res)
+                if not gf or not gf.get_path():
+                    return
+                out_p = gf.get_path()
+                if not out_p.lower().endswith(".mid"):
+                    out_p += ".mid"
+                cnt = export_full_mix_midi(
+                    self._current_midi,
+                    out_p,
+                    muted_tracks=self._muted_tracks,
+                    solo_tracks=self._solo_tracks,
+                    track_gains=self._track_gains,
+                    track_programs=self._track_programs,
+                )
+                self._toast(f"Saved customized mix ({cnt} notes) → {os.path.basename(out_p)}")
+            except GLib.Error:
+                pass
+            except Exception as exc:
+                self._toast(f"Save mix failed: {exc}")
+
+        dlg.save(self, None, on_done)
 
     # ------------------------------------------------------------------ Humanizer & Acoustics
     def _on_humanize_toggled(self, sw: Gtk.Switch, _pspec) -> None:
@@ -3451,6 +3822,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         key_tracks = [st.key_tracks[i] for i in range(128)]
         self._visualizer.update_playback_state(
             st.current_time, bool(st.sustain_down), active_keys, key_tracks
+        )
+        self._multitrack.update_playback_state(
+            st.current_time, active_keys, key_tracks
         )
         return True
 

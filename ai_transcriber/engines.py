@@ -900,12 +900,15 @@ def _fuse_full_mix_stems(
         return
 
     mel_by_key: Dict[str, List[NoteEvent]] = defaultdict(list)
+    all_isolated_mel: List[NoteEvent] = []
     drum_existing: List[NoteEvent] = []
     for s in collected:
         if s.is_drum:
             drum_existing.extend(s.notes)
         else:
             mel_by_key[program_to_instrument_key(s.program, False)].extend(s.notes)
+            if not (32 <= s.program <= 39):
+                all_isolated_mel.extend(s.notes)
 
     for ms in mix_stems:
         if not ms.notes:
@@ -920,7 +923,11 @@ def _fuse_full_mix_stems(
 
         if 32 <= ms.program <= 39:
             if not got_bass_notes:
-                extra_b = _filter_non_duplicate_notes(mel_by_key.get("bass", []) + mel_by_key.get("synth_bass", []), ms.notes, tol_sec=0.050)
+                extra_b = _filter_non_duplicate_notes(
+                    mel_by_key.get("bass", []) + mel_by_key.get("synth_bass", []),
+                    ms.notes,
+                    tol_sec=0.050,
+                )
                 if extra_b:
                     collected.append(StemTranscription(ms.name, ms.program, 0, notes=extra_b, is_drum=False))
                     mel_by_key[program_to_instrument_key(ms.program, False)].extend(extra_b)
@@ -931,6 +938,13 @@ def _fuse_full_mix_stems(
         # Recover missing instruments OR sections missed in isolated 'other' stem
         if len(existing) < max(12, int(0.45 * len(ms.notes))):
             extra = _filter_non_duplicate_notes(existing, ms.notes, tol_sec=0.050)
+            # Suppress cross-family exact-onset/pitch doubling when full-mix re-labeled an isolated stem
+            non_cross = _filter_non_duplicate_notes(all_isolated_mel, extra, tol_sec=0.032)
+            is_pad_or_string = (16 <= ms.program <= 23) or (48 <= ms.program <= 55) or (88 <= ms.program <= 95)
+            if len(extra) > 0:
+                overlap_ratio = 1.0 - (len(non_cross) / float(len(extra)))
+                if (not is_pad_or_string) or overlap_ratio >= 0.70:
+                    extra = non_cross
             if len(extra) >= 4:
                 collected.append(
                     StemTranscription(
@@ -943,6 +957,81 @@ def _fuse_full_mix_stems(
                     )
                 )
                 mel_by_key[fk].extend(extra)
+
+
+def _dedupe_cross_stem_bleed(stems: List[StemTranscription]) -> None:
+    """Suppress quiet short bleed echoes duplicated across competing melodic non-bass tracks."""
+    mel = [s for s in stems if not s.is_drum and not (32 <= s.program <= 39) and s.notes]
+    if len(mel) < 2:
+        return
+
+    # Index louder notes by pitch for O(1) lookup
+    all_by_pitch: Dict[int, List[Tuple[int, NoteEvent]]] = defaultdict(list)
+    for ti, s in enumerate(mel):
+        for n in s.notes:
+            all_by_pitch[n.pitch].append((ti, n))
+
+    for ti, s in enumerate(mel):
+        if len(s.notes) <= 12:
+            continue
+        kept: List[NoteEvent] = []
+        for n in s.notes:
+            dur = n.end - n.start
+            is_bleed = False
+            if dur < 0.35:
+                for oj, other in all_by_pitch.get(n.pitch, ()):
+                    if oj == ti:
+                        continue
+                    if abs(n.start - other.start) <= 0.028 and n.velocity <= other.velocity - 18:
+                        is_bleed = True
+                        break
+            if not is_bleed:
+                kept.append(n)
+        if len(kept) >= max(8, int(0.40 * len(s.notes))):
+            s.notes = kept
+
+
+def _upgrade_piano_with_transkun(
+    merged: List[StemTranscription],
+    audio_stereo: np.ndarray,
+    sr: int,
+    mix_db: float,
+    device: str = "auto",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> None:
+    """When Piano is prominent in Auto-Mode, upgrade Piano clarity via htdemucs_6s + Transkun v2."""
+    piano_stems = [s for s in merged if not s.is_drum and s.program in (0, 1) and s.notes]
+    if not piano_stems:
+        return
+    total_mel = sum(len(s.notes) for s in merged if not s.is_drum)
+    piano_cnt = sum(len(s.notes) for s in piano_stems)
+    if piano_cnt < 45 or piano_cnt < int(0.16 * max(1, total_mel)):
+        return
+
+    if progress_cb:
+        progress_cb(0.83, "Isolating & upgrading Concert Piano clarity (HTDemucs_6s + Transkun v2)...")
+    try:
+        stems_6s = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
+        if "piano" not in stems_6s:
+            return
+        p_aud, p_sr = stems_6s["piano"]
+        del stems_6s
+        p_db = rms_dbfs(p_aud)
+        if p_db <= max(-32.0, mix_db - 18.0):
+            return
+        tk = transcribe_transkun_v2(p_aud, p_sr, device=device)
+        if not tk or len(tk.notes) < 25:
+            return
+        reconstruct_velocities_from_audio([tk], p_aud, p_sr, mix_ref_db=mix_db, stem_rms_db=p_db)
+
+        primary = piano_stems[0]
+        extra_mt3 = _filter_non_duplicate_notes(tk.notes, primary.notes, tol_sec=0.060)
+        combined = sorted(tk.notes + extra_mt3, key=lambda n: (n.start, n.pitch))
+        primary.notes = combined
+        primary.pedals = list(tk.pedals)
+        primary.is_piano = True
+    except Exception:
+        return
 
 
 def _recover_melodic_gaps_transkun(
@@ -1087,6 +1176,7 @@ def transcribe_ultra_multi(
     bundle = _load_yourmt3_bundle(profile)
 
     collected: List[StemTranscription] = []
+    mix_db = rms_dbfs(audio_stereo)
     try:
         stem_aud_map: Dict[str, Tuple[np.ndarray, int]] = {}
         got_bass_notes = False
@@ -1094,7 +1184,8 @@ def transcribe_ultra_multi(
         # 1. Drums stem
         if need_drums and "drums" in stems_ft:
             d_aud, d_sr = stems_ft["drums"]
-            if rms_dbfs(d_aud) > -42.0:
+            d_db = rms_dbfs(d_aud)
+            if d_db > -42.0:
                 if progress_cb:
                     progress_cb(0.44, f"Transcribing isolated Drums on {dev_lbl}...")
                 d_stems = _infer_yourmt3_with_bundle(bundle, d_aud, d_sr, profile)
@@ -1103,13 +1194,14 @@ def transcribe_ultra_multi(
                     ds = StemTranscription(
                         name="Drum Kit", program=0, channel=9, notes=drum_notes, is_drum=True
                     )
-                    reconstruct_velocities_from_audio([ds], d_aud, d_sr)
+                    reconstruct_velocities_from_audio([ds], d_aud, d_sr, mix_ref_db=mix_db, stem_rms_db=d_db)
                     collected.append(ds)
 
         # 2. Bass stem (hybrid YourMT3+ plucked bass + onset-aware low sub-bass tracker)
         if need_bass and "bass" in stems_ft:
             b_aud, b_sr = stems_ft["bass"]
-            if rms_dbfs(b_aud) > -44.0:
+            b_db = rms_dbfs(b_aud)
+            if b_db > -44.0:
                 if progress_cb:
                     progress_cb(0.52, f"Transcribing isolated Bass / Synth Bass on {dev_lbl}...")
                 stem_aud_map["bass"] = (b_aud, b_sr)
@@ -1126,13 +1218,14 @@ def transcribe_ultra_multi(
                         name="Electric Bass", program=33, channel=0, notes=mono_bass, is_drum=False
                     )
                     refine_electronic_timbre([bs], stem_aud_map)
-                    reconstruct_velocities_from_audio([bs], b_aud, b_sr)
+                    reconstruct_velocities_from_audio([bs], b_aud, b_sr, mix_ref_db=mix_db, stem_rms_db=b_db)
                     collected.append(bs)
 
         # 3. Other melodic/harmonic stem (Piano, EP, Organ, Bells, Guitar, Strings, Harp, Brass, Reeds, Winds, Synths)
         if need_other and "other" in stems_ft:
             o_aud, o_sr = stems_ft["other"]
-            if rms_dbfs(o_aud) > -44.0:
+            o_db = rms_dbfs(o_aud)
+            if o_db > -44.0:
                 if progress_cb:
                     progress_cb(0.62, f"Transcribing Piano, Synths, Guitars & Orchestra on {dev_lbl}...")
                 stem_aud_map["other"] = (o_aud, o_sr)
@@ -1147,13 +1240,12 @@ def transcribe_ultra_multi(
                     kept_other.append(s)
                 if kept_other:
                     refine_electronic_timbre(kept_other, stem_aud_map)
-                    reconstruct_velocities_from_audio(kept_other, o_aud, o_sr)
+                    reconstruct_velocities_from_audio(kept_other, o_aud, o_sr, mix_ref_db=mix_db, stem_rms_db=o_db)
                     collected.extend(kept_other)
 
         # 4. Vocals / Lead solos routed to 'vocals' stem (preserve vocals AND Sax/Flute/Violin/Synth solos!)
         if need_vocals and "vocals" in stems_ft:
             v_aud, v_sr = stems_ft["vocals"]
-            mix_db = rms_dbfs(audio_stereo)
             voc_db = rms_dbfs(v_aud)
             explicit_vocal_target = (target_set is not None) and bool(target_set & {"vocals", "choir"})
             if voc_db > -38.0 and (voc_db > (mix_db - 22.0) or explicit_vocal_target):
@@ -1175,15 +1267,15 @@ def transcribe_ultra_multi(
                             StemTranscription("Lead Vocals", 53, 0, notes=mono_v, is_drum=False)
                         ]
                 if kept_vocal_stems:
-                    reconstruct_velocities_from_audio(kept_vocal_stems, v_aud, v_sr)
+                    reconstruct_velocities_from_audio(kept_vocal_stems, v_aud, v_sr, mix_ref_db=mix_db, stem_rms_db=voc_db)
                     collected.extend(kept_vocal_stems)
 
         # 5. Full-Mix Complementary Pass (captures Guitars, Synth Pads, Organs, Reeds missed by stem isolation)
         if target_set is None:
             if progress_cb:
-                progress_cb(0.80, f"Fusing Full-Mix instrument detection on {dev_lbl}...")
+                progress_cb(0.79, f"Fusing Full-Mix instrument detection on {dev_lbl}...")
             mix_stems = _infer_yourmt3_with_bundle(bundle, audio_stereo, sr, profile, normalize_quiet=False)
-            reconstruct_velocities_from_audio(mix_stems, audio_stereo, sr)
+            reconstruct_velocities_from_audio(mix_stems, audio_stereo, sr, mix_ref_db=mix_db, stem_rms_db=mix_db - 6.0)
             _fuse_full_mix_stems(collected, mix_stems, got_bass_notes)
     finally:
         model, adapter, _, _ = bundle
@@ -1194,6 +1286,11 @@ def transcribe_ultra_multi(
     merged = _merge_stems_by_program(collected)
     if not merged:
         merged = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
+
+    # 5b. High-res Transkun v2 Piano clarity upgrade + cross-stem bleed dedup (Auto-Mode)
+    if target_set is None:
+        _upgrade_piano_with_transkun(merged, audio_stereo, sr, mix_db, device=device, progress_cb=progress_cb)
+        _dedupe_cross_stem_bleed(merged)
 
     # 6. Active-Audio Melodic Silence-Gap Recovery (fill any >= 1.0s silent holes with Transkun v2)
     if target_set is None:
