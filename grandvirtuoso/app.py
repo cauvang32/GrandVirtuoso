@@ -2800,7 +2800,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         # AI Mode dropdown
         modes = [
             ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
-            ("Full Song → Chosen Instrument(s) (Piano Default)", "target"),
+            ("Full Song → Piano Cover / Chosen Instrument(s)", "target"),
             ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
             ("Full Song → All Instruments Ultra-Studio (Stem + YourMT3+ MoE)", "multi"),
         ]
@@ -2863,11 +2863,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         target_box.append(t_grid)
 
         arr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        arr_lbl = Gtk.Label(label="Arrange song melody to chosen instrument if absent")
+        arr_lbl = Gtk.Label(label="Arrange full song cover onto chosen instrument(s) (off = extract original stem only)")
         arr_lbl.add_css_class("gv-slider-label")
         arr_lbl.set_hexpand(True)
         arr_lbl.set_halign(Gtk.Align.START)
-        arrange_sw = Gtk.Switch(active=False)
+        arr_lbl.set_wrap(True)
+        arrange_sw = Gtk.Switch(active=True)
         arr_row.append(arr_lbl)
         arr_row.append(arrange_sw)
         target_box.append(arr_row)
@@ -2972,6 +2973,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 cmd.extend(["--instruments", ",".join(chosen_insts)])
                 if arrange_sw.get_active():
                     cmd.append("--arrange")
+                else:
+                    cmd.append("--no-arrange")
 
             run_btn.set_sensitive(False)
             choose_in_btn.set_sensitive(False)

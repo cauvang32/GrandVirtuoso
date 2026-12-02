@@ -270,37 +270,28 @@ def arrange_melody_to_target(
     spec: TargetInstrumentSpec,
 ) -> Optional[StemTranscription]:
     """Map melodic/harmonic essence cleanly onto a requested TargetInstrumentSpec."""
-    melodic_notes: List[NoteEvent] = []
-    for st in source_stems:
-        if not st.is_drum:
-            melodic_notes.extend(st.notes)
-    if not melodic_notes:
+    from .arranger import arrange_to_instrument
+
+    vocals = [n for st in source_stems if not st.is_drum and st.program in (52, 53, 54, 55, 100, 101) for n in st.notes]
+    bass = [n for st in source_stems if not st.is_drum and 32 <= st.program <= 39 for n in st.notes]
+    other = [
+        n
+        for st in source_stems
+        if not st.is_drum and st.program not in (52, 53, 54, 55, 100, 101) and not (32 <= st.program <= 39)
+        for n in st.notes
+    ]
+    pedals = [p for st in source_stems for p in st.pedals]
+    if not (vocals or bass or other):
         return None
-
-    arranged: List[NoteEvent] = []
-    seen = set()
-    for n in sorted(melodic_notes, key=lambda x: (round(x.start, 2), x.pitch)):
-        p = int(n.pitch)
-        while p < spec.pitch_min:
-            p += 12
-        while p > spec.pitch_max:
-            p -= 12
-        p = max(spec.pitch_min, min(spec.pitch_max, p))
-        k = (round(n.start * 40), p)
-        if k in seen:
-            continue
-        seen.add(k)
-        arranged.append(NoteEvent(start=n.start, end=n.end, pitch=p, velocity=n.velocity))
-
-    return StemTranscription(
-        name=spec.short_label,
-        program=0 if spec.is_drum else spec.gm_program,
-        channel=9 if spec.is_drum else 0,
-        notes=arranged,
-        pedals=[],
-        is_piano=(spec.key == "piano"),
-        is_drum=spec.is_drum,
+    res = arrange_to_instrument(
+        spec=spec,
+        vocal_notes=vocals,
+        bass_notes=bass,
+        other_notes=other,
+        transkun_notes=[],
+        transkun_pedals=pedals,
     )
+    return res if res.notes else None
 
 
 def _merge_notes_dedup(base: List[NoteEvent], extra: List[NoteEvent], tol_sec: float = 0.030) -> List[NoteEvent]:

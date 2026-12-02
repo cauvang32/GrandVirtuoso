@@ -48,7 +48,7 @@ def run_transcription(
     clean_level: str = "balanced",
     device: str = "auto",
     instruments: str = "piano",
-    arrange: bool = False,
+    arrange: Optional[bool] = None,
     json_progress: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -89,7 +89,7 @@ def run_transcription(
             audio_stereo,
             sr,
             target_instruments=targets,
-            arrange_to_target=arrange,
+            arrange_to_target=True if arrange is None else arrange,
             device=device,
             progress_cb=lambda p, msg: _emit(json_progress, p, msg),
         )
@@ -98,7 +98,7 @@ def run_transcription(
             audio_stereo,
             sr,
             target_instruments=["piano"],
-            arrange_to_target=arrange,
+            arrange_to_target=True if arrange is None else arrange,
             device=device,
             progress_cb=lambda p, msg: _emit(json_progress, p, msg),
         )
@@ -169,9 +169,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--arrange",
+        dest="arrange",
         action="store_true",
-        default=False,
-        help="Arrange song melody onto selected target instrument(s) if absent in mix",
+        default=None,
+        help="Arrange full song (melody + harmony + bass) onto chosen target instrument(s) [default for target/song-piano]",
+    )
+    parser.add_argument(
+        "--no-arrange",
+        dest="arrange",
+        action="store_false",
+        help="Extract only the original instrument stem(s) from the mix (do not arrange other parts)",
     )
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")

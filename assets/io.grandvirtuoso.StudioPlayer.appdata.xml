@@ -14,4 +14,11 @@
   </description>
   <launchable type="desktop-id">io.grandvirtuoso.StudioPlayer.desktop</launchable>
   <url type="homepage">https://github.com/cauvang32/GrandVirtuoso</url>
+  <releases>
+    <release version="2.0.1" date="2026-12-02">
+      <description>
+        <p>Full-Song Piano Cover and Single-Instrument Arranger (zero dead silence), upgraded 300 DPI PDF-to-MIDI with printed BPM and Major/Minor key recognition, Studio Tools menu, and persistent Recent MIDI History sidebar.</p>
+      </description>
+    </release>
+  </releases>
 </component>

@@ -126,10 +126,107 @@ def _verify_general_postprocess_unit() -> None:
     print(f"  Unit checks OK: lead 12->1, tracks 11->{len(mel_cons)} mel + drums, sub-bass={len(sub_notes)} notes {sorted(detected_pitches)}")
 
 
+def _verify_arranger_unit() -> None:
+    """Verify zero-silence full-song Piano Cover and single-instrument role arrangements."""
+    import numpy as np
+    from ai_transcriber.arranger import (
+        arrange_piano_cover,
+        arrange_to_instrument,
+        compute_active_coverage,
+    )
+    from ai_transcriber.instruments import TARGET_BY_KEY
+    from ai_transcriber.postprocess import NoteEvent, PedalEvent
+
+    print("=== 0d. Full-Song Piano Cover & Single-Instrument Arranger Unit Checks ===")
+    sr = 16000
+    dur = 8.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+    sig = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    audio_stereo = np.stack([sig, sig], axis=1)
+
+    # Vocals present in 0..3.5s, silent in 3.5..8.0s (instrumental solo bridge)
+    vocal_notes = [
+        NoteEvent(0.0 + i * 0.5, 0.45 + i * 0.5, 72 + (i % 4), 92)
+        for i in range(7)
+    ]
+    # Instrumental melody in 3.5..8.0s + chordal pad + some clashing notes on top of vocals
+    other_notes = [
+        NoteEvent(0.0 + i * 0.5, 0.48 + i * 0.5, 64, 70)
+        for i in range(16)
+    ] + [
+        NoteEvent(0.0 + i * 0.5, 0.48 + i * 0.5, 73 + (i % 4), 85)  # minor-2nd clash above vocals in 0..3.5s!
+        for i in range(7)
+    ] + [
+        NoteEvent(3.5 + i * 0.5, 3.96 + i * 0.5, 76 + (i % 3), 90)
+        for i in range(9)
+    ]
+    bass_notes = [NoteEvent(0.0 + i * 1.0, 0.95 + i * 1.0, 36 + (i % 3) * 2, 84) for i in range(6)]
+    transkun_notes = [
+        NoteEvent(0.0 + i * 0.5, 0.45 + i * 0.5, 60 + (i % 5) * 2, 76)
+        for i in range(16)
+    ]
+    pedals = [PedalEvent(0.0, 64, 127), PedalEvent(4.0, 64, 0)]
+
+    piano_stem = arrange_piano_cover(
+        vocal_notes=vocal_notes,
+        bass_notes=bass_notes,
+        other_notes=other_notes,
+        transkun_notes=transkun_notes,
+        transkun_pedals=pedals,
+        drumless_audio=audio_stereo,
+        sr=sr,
+    )
+    cov_piano = compute_active_coverage(piano_stem.notes, audio_stereo, sr)
+    assert cov_piano >= 0.90, f"Expected >=0.90 piano active coverage, got {cov_piano:.2f}"
+    # Verify vocal melody preserved
+    voc_hits = sum(
+        1 for vn in vocal_notes if any(n.pitch == vn.pitch and abs(n.start - vn.start) <= 0.05 for n in piano_stem.notes)
+    )
+    assert voc_hits == len(vocal_notes), f"Vocal melody recall {voc_hits}/{len(vocal_notes)} < 1.0"
+    # Verify instrumental bridge 4..8s filled cleanly
+    bridge_notes = [n for n in piano_stem.notes if 4.0 <= n.start <= 7.8]
+    assert len(bridge_notes) >= 6, f"Expected bridge filled cleanly, got {len(bridge_notes)}"
+    # Check max simultaneous notes never explodes
+    for ts in np.arange(0.1, 7.9, 0.25):
+        sim = [n for n in piano_stem.notes if n.start <= ts < n.end]
+        assert len(sim) <= 8, f"Too dense polyphony at {ts:.2f}s: {len(sim)}"
+        # Verify no minor-2nd clash against active vocal pitch in 0..3.4s
+        if ts < 3.4:
+            act_v = [vn.pitch for vn in vocal_notes if vn.start <= ts < vn.end]
+            if act_v:
+                vp = act_v[0]
+                assert all(abs(sn.pitch - vp) != 1 for sn in sim), f"Minor-2nd clash near {ts:.2f}s vs vocal {vp}: {[s.pitch for s in sim]}"
+
+    # Test single non-piano targets: Winds (monophonic), Acoustic Guitar (polyphonic <=5), Bass (monophonic)
+    flute_stem = arrange_to_instrument(
+        TARGET_BY_KEY["winds"], vocal_notes, bass_notes, other_notes, transkun_notes, [], drumless_audio=audio_stereo, sr=sr
+    )
+    assert compute_active_coverage(flute_stem.notes, audio_stereo, sr) >= 0.90
+    for i in range(1, len(flute_stem.notes)):
+        assert flute_stem.notes[i].start >= flute_stem.notes[i - 1].end - 0.002, "Winds arrangement must be monophonic"
+
+    gtr_stem = arrange_to_instrument(
+        TARGET_BY_KEY["acoustic_guitar"], vocal_notes, bass_notes, other_notes, transkun_notes, [], drumless_audio=audio_stereo, sr=sr
+    )
+    assert compute_active_coverage(gtr_stem.notes, audio_stereo, sr) >= 0.90
+    assert gtr_stem.program == 24 and not gtr_stem.is_piano
+
+    bass_stem = arrange_to_instrument(
+        TARGET_BY_KEY["bass"], vocal_notes, bass_notes, other_notes, transkun_notes, [], drumless_audio=audio_stereo, sr=sr
+    )
+    assert compute_active_coverage(bass_stem.notes, audio_stereo, sr) >= 0.85
+    assert bass_stem.program == 33
+    print(
+        f"  Arranger checks OK: piano_cov={cov_piano:.2f} ({len(piano_stem.notes)} notes), "
+        f"flute={len(flute_stem.notes)}, guitar={len(gtr_stem.notes)}, bass={len(bass_stem.notes)}"
+    )
+
+
 def main() -> int:
     from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile
 
     _verify_general_postprocess_unit()
+    _verify_arranger_unit()
 
     hw = get_gpu_info()
     assert "auto_profile" in hw, "Missing auto_profile in get_gpu_info()"

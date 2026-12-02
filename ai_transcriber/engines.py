@@ -9,6 +9,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .arranger import arrange_to_instrument, extract_top_melody  # noqa: E402
 from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 from .instruments import (
     TARGET_BY_KEY,
@@ -1033,6 +1034,298 @@ def transcribe_ultra_multi(
     return matched
 
 
+def _sum_aligned_stems(*stems: Tuple[np.ndarray, int]) -> Tuple[np.ndarray, int]:
+    """Mix multiple equal-sample-rate stems cleanly to stereo float32 with headroom."""
+    valid = [(a, s) for a, s in stems if a is not None and a.size > 0]
+    if not valid:
+        return np.zeros((0, 2), dtype=np.float32), 44100
+    target_sr = valid[0][1]
+    min_len = min(a.shape[0] for a, _ in valid)
+    mix = np.zeros((min_len, 2), dtype=np.float32)
+    for aud, _ in valid:
+        arr = aud[:min_len]
+        if arr.ndim == 1:
+            arr = np.stack([arr, arr], axis=1)
+        elif arr.shape[1] == 1:
+            arr = np.repeat(arr, 2, axis=1)
+        mix += arr[:, :2].astype(np.float32, copy=False)
+    peak = float(np.max(np.abs(mix))) if mix.size > 0 else 0.0
+    if peak > 0.96:
+        mix *= np.float32(0.95 / peak)
+    return mix, target_sr
+
+
+def transcribe_arranged_target(
+    audio_stereo: np.ndarray,
+    sr: int,
+    target_instruments: Optional[List[str]] = None,
+    device: str = "auto",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[StemTranscription]:
+    """Full-song cover & single-instrument arranger using clean drumless stems + role distribution."""
+    profile = resolve_compute_profile(device)
+    dev_lbl = str(profile["display_label"])
+    targets = parse_instrument_selection(",".join(target_instruments) if target_instruments else "piano")
+    melodic_targets = [t for t in targets if t != "drums"]
+    need_drums = "drums" in targets
+
+    if progress_cb:
+        progress_cb(0.16, f"Separating Vocals, Bass, Drums & Accompaniment (HTDemucs_ft) on {dev_lbl}...")
+    stems_ft = separate_stems_htdemucs_ft(audio_stereo, sr, device=device)
+
+    v_pair = stems_ft.get("vocals", (np.zeros((0, 2), dtype=np.float32), sr))
+    b_pair = stems_ft.get("bass", (np.zeros((0, 2), dtype=np.float32), sr))
+    o_pair = stems_ft.get("other", (np.zeros((0, 2), dtype=np.float32), sr))
+    d_pair = stems_ft.get("drums", (np.zeros((0, 2), dtype=np.float32), sr))
+
+    drumless_inst, drumless_sr = _sum_aligned_stems(o_pair, b_pair)
+    drumless_full, full_sr = _sum_aligned_stems(v_pair, b_pair, o_pair)
+    if drumless_full.size == 0:
+        drumless_full, full_sr = audio_stereo, sr
+
+    has_ymt3 = os.path.isfile(_find_ai_model(_YOURMT3_REL))
+    vocal_notes: List[NoteEvent] = []
+    bass_notes: List[NoteEvent] = []
+    other_stems: List[StemTranscription] = []
+    drum_stem: Optional[StemTranscription] = None
+
+    if has_ymt3:
+        if progress_cb:
+            progress_cb(0.36, f"Loading YourMT3+ MoE Transformer on {dev_lbl}...")
+        bundle = _load_yourmt3_bundle(profile)
+        try:
+            stem_aud_map: Dict[str, Tuple[np.ndarray, int]] = {}
+
+            # 1. Bass stem (YourMT3+ + sub-bass tracker)
+            b_aud, b_sr = b_pair
+            if b_aud.size > 0 and rms_dbfs(b_aud) > -44.0:
+                if progress_cb:
+                    progress_cb(0.45, f"Extracting Bass / harmonic roots on {dev_lbl}...")
+                stem_aud_map["bass"] = (b_aud, b_sr)
+                b_stems = _infer_yourmt3_with_bundle(bundle, b_aud, b_sr, profile)
+                raw_bass = sorted(
+                    [n for s in b_stems if not s.is_drum for n in s.notes if 24 <= n.pitch <= 64],
+                    key=lambda x: x.start,
+                )
+                sub_bass = _extract_sub_bass_notes(b_aud, b_sr)
+                bass_notes = _fuse_bass_notes(raw_bass, sub_bass)
+
+            # 2. Other melodic/harmonic stem
+            o_aud, o_sr = o_pair
+            if o_aud.size > 0 and rms_dbfs(o_aud) > -44.0:
+                if progress_cb:
+                    progress_cb(0.56, f"Extracting accompaniment & lead melodies on {dev_lbl}...")
+                stem_aud_map["other"] = (o_aud, o_sr)
+                o_stems = _infer_yourmt3_with_bundle(bundle, o_aud, o_sr, profile)
+                for s in o_stems:
+                    if s.is_drum:
+                        continue
+                    if bass_notes and (32 <= s.program <= 39):
+                        continue
+                    other_stems.append(s)
+                if other_stems:
+                    refine_electronic_timbre(other_stems, stem_aud_map)
+                    reconstruct_velocities_from_audio(other_stems, o_aud, o_sr)
+
+            # 3. Vocals stem (with monophonic pitch fallback so soft vocals aren't lost)
+            v_aud, v_sr = v_pair
+            if v_aud.size > 0 and rms_dbfs(v_aud) > -40.0:
+                if progress_cb:
+                    progress_cb(0.66, f"Extracting Vocal melody on {dev_lbl}...")
+                v_stems = _infer_yourmt3_with_bundle(bundle, v_aud, v_sr, profile)
+                mix_db = rms_dbfs(audio_stereo)
+                voc_db = rms_dbfs(v_aud)
+                if voc_db > (mix_db - 20.0):
+                    for s in v_stems:
+                        if not s.is_drum and s.program in (52, 53, 54, 55, 100, 101):
+                            vocal_notes.extend(s.notes)
+                    if len(vocal_notes) < 12:
+                        vocal_notes = [
+                            n for s in v_stems if not s.is_drum for n in s.notes if 43 <= n.pitch <= 91
+                        ]
+                    if len(vocal_notes) < 12:
+                        vocal_notes = _extract_mono_pitch(v_aud, v_sr, 45, 88, min_dur=0.07)
+                    if vocal_notes:
+                        vs_tmp = StemTranscription("Lead Vocals", 53, 0, notes=vocal_notes)
+                        reconstruct_velocities_from_audio([vs_tmp], v_aud, v_sr)
+                        vocal_notes = vs_tmp.notes
+
+            # 4. Optional Drums stem
+            if need_drums:
+                d_aud, d_sr = d_pair
+                if d_aud.size > 0 and rms_dbfs(d_aud) > -42.0:
+                    if progress_cb:
+                        progress_cb(0.73, f"Extracting Drums on {dev_lbl}...")
+                    d_stems = _infer_yourmt3_with_bundle(bundle, d_aud, d_sr, profile)
+                    d_notes = [n for s in d_stems if s.is_drum for n in s.notes]
+                    if d_notes:
+                        drum_stem = StemTranscription("Drum Kit", 0, 9, notes=d_notes, is_drum=True)
+                        reconstruct_velocities_from_audio([drum_stem], d_aud, d_sr)
+        finally:
+            model, adapter, _, _ = bundle
+            model.to("cpu")
+            del adapter, model
+            clear_accelerator_cache(str(profile["backend"]))
+    else:
+        # Resilient fallback when YourMT3+ weights are not downloaded yet
+        b_aud, b_sr = b_pair
+        if b_aud.size > 0:
+            bass_notes = _extract_sub_bass_notes(b_aud, b_sr)
+        v_aud, v_sr = v_pair
+        if v_aud.size > 0 and rms_dbfs(v_aud) > -38.0:
+            vocal_notes = _extract_mono_pitch(v_aud, v_sr, 45, 88, min_dur=0.07)
+        o_aud, o_sr = o_pair
+        if o_aud.size > 0 and rms_dbfs(o_aud) > -44.0:
+            o_notes = _extract_poly_spectral_fallback(o_aud, o_sr)
+            if o_notes:
+                other_stems.append(StemTranscription("Accompaniment", 0, 0, notes=o_notes, is_piano=True))
+
+    other_notes = [n for s in other_stems for n in s.notes]
+
+    # Run Transkun v2 on drumless instrumental mix whenever chordal voicing / pedal is helpful
+    chordal_keys = {"piano", "electric_piano", "acoustic_guitar", "electric_guitar", "strings", "synth_pad"}
+    transkun_notes: List[NoteEvent] = []
+    transkun_pedals: List[PedalEvent] = []
+    if any(t in chordal_keys for t in melodic_targets):
+        trans_src = drumless_inst if drumless_inst.size > 0 else drumless_full
+        trans_sr = drumless_sr if drumless_inst.size > 0 else full_sr
+        if trans_src.size > 0 and rms_dbfs(trans_src) > -46.0:
+            if progress_cb:
+                progress_cb(0.80, f"Capturing expressive accompaniment & pedal (Transkun v2) on {dev_lbl}...")
+            tk_res = transcribe_transkun_v2(trans_src, trans_sr, device=device)
+            transkun_notes = tk_res.notes
+            transkun_pedals = tk_res.pedals
+
+    if progress_cb:
+        progress_cb(0.88, "Arranging melody, harmony & bass onto target instrument(s)...")
+
+    out_stems: List[StemTranscription] = []
+    if len(melodic_targets) == 1:
+        spec = TARGET_BY_KEY[melodic_targets[0]]
+        out_stems.append(
+            arrange_to_instrument(
+                spec=spec,
+                vocal_notes=vocal_notes,
+                bass_notes=bass_notes,
+                other_notes=other_notes,
+                transkun_notes=transkun_notes,
+                transkun_pedals=transkun_pedals,
+                drumless_audio=drumless_full,
+                sr=full_sr,
+            )
+        )
+    elif len(melodic_targets) >= 2:
+        has_bass_target = "bass" in melodic_targets
+        has_vocal_target = "vocals" in melodic_targets
+        lead_targets = [t for t in melodic_targets if t in ("synth_lead", "winds", "brass")]
+        chord_targets = [t for t in melodic_targets if t in chordal_keys]
+        dedicated_lead_covers_melody = has_vocal_target and len(vocal_notes) >= 8
+
+        chord_lead_assigned = False
+        for tkey in melodic_targets:
+            spec = TARGET_BY_KEY[tkey]
+            if tkey == "bass":
+                out_stems.append(
+                    arrange_to_instrument(
+                        spec=spec,
+                        vocal_notes=vocal_notes,
+                        bass_notes=bass_notes,
+                        other_notes=other_notes,
+                        transkun_notes=transkun_notes,
+                        transkun_pedals=[],
+                        drumless_audio=drumless_full,
+                        sr=full_sr,
+                    )
+                )
+            elif tkey == "vocals":
+                v_only = extract_top_melody(vocal_notes, pitch_min=45, pitch_max=92) if vocal_notes else []
+                if v_only:
+                    out_stems.append(
+                        StemTranscription(name=spec.short_label, program=spec.gm_program, channel=0, notes=v_only)
+                    )
+                else:
+                    out_stems.append(
+                        arrange_to_instrument(
+                            spec=spec,
+                            vocal_notes=vocal_notes,
+                            bass_notes=bass_notes,
+                            other_notes=other_notes,
+                            transkun_notes=transkun_notes,
+                            transkun_pedals=[],
+                            drumless_audio=drumless_full,
+                            sr=full_sr,
+                        )
+                    )
+            elif tkey in lead_targets and not chord_targets and tkey == lead_targets[0]:
+                out_stems.append(
+                    arrange_to_instrument(
+                        spec=spec,
+                        vocal_notes=vocal_notes,
+                        bass_notes=bass_notes,
+                        other_notes=other_notes,
+                        transkun_notes=transkun_notes,
+                        transkun_pedals=[],
+                        drumless_audio=drumless_full,
+                        sr=full_sr,
+                    )
+                )
+            elif tkey in chord_targets and not chord_lead_assigned:
+                chord_lead_assigned = True
+                # Primary chordal instrument carries harmony + bass (if no bass target) + lead (unless dedicated lead carries it)
+                sub_vocals = [] if dedicated_lead_covers_melody else vocal_notes
+                out_stems.append(
+                    arrange_to_instrument(
+                        spec=spec,
+                        vocal_notes=sub_vocals,
+                        bass_notes=bass_notes,
+                        other_notes=other_notes,
+                        transkun_notes=transkun_notes,
+                        transkun_pedals=transkun_pedals,
+                        drumless_audio=drumless_full,
+                        sr=full_sr,
+                        include_lead=(not dedicated_lead_covers_melody) and not lead_targets,
+                        include_bass=(not has_bass_target),
+                    )
+                )
+            else:
+                # Secondary instrument: keep matching stem from mix or arrange idiomatic part
+                matched_notes = [
+                    n for s in other_stems if program_to_instrument_key(s.program, False) == tkey for n in s.notes
+                ]
+                if matched_notes:
+                    out_stems.append(
+                        StemTranscription(
+                            name=spec.short_label,
+                            program=spec.gm_program,
+                            channel=0,
+                            notes=matched_notes,
+                            is_piano=(tkey == "piano"),
+                        )
+                    )
+                else:
+                    out_stems.append(
+                        arrange_to_instrument(
+                            spec=spec,
+                            vocal_notes=[] if dedicated_lead_covers_melody else vocal_notes,
+                            bass_notes=bass_notes,
+                            other_notes=other_notes,
+                            transkun_notes=transkun_notes,
+                            transkun_pedals=transkun_pedals,
+                            drumless_audio=drumless_full,
+                            sr=full_sr,
+                            include_lead=(not dedicated_lead_covers_melody),
+                            include_bass=(not has_bass_target),
+                        )
+                    )
+
+    if need_drums and drum_stem is not None and drum_stem.notes:
+        out_stems.append(drum_stem)
+
+    if not out_stems:
+        return [transcribe_transkun_v2(drumless_full, full_sr, device=device)]
+    return [s for s in out_stems if s.notes]
+
+
 def transcribe_target_instruments(
     audio_stereo: np.ndarray,
     sr: int,
@@ -1041,11 +1334,21 @@ def transcribe_target_instruments(
     device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
-    """Extract chosen target instrument(s) from a full mix (Piano default with dedicated 6-stem + Transkun v2)."""
+    """Arrange full song onto target instrument(s), or extract only original stems when arrange_to_target=False."""
     targets = parse_instrument_selection(",".join(target_instruments) if target_instruments else "piano")
     profile = resolve_compute_profile(device)
     dev_lbl = str(profile["display_label"])
 
+    if arrange_to_target:
+        return transcribe_arranged_target(
+            audio_stereo=audio_stereo,
+            sr=sr,
+            target_instruments=targets,
+            device=device,
+            progress_cb=progress_cb,
+        )
+
+    # Stem Extraction Only mode (extracts only notes actually played by chosen instrument in the mix)
     if targets == ["piano"]:
         if progress_cb:
             progress_cb(0.18, f"Isolating Piano stem (HTDemucs 6-Stem) on {dev_lbl}...")
@@ -1053,26 +1356,18 @@ def transcribe_target_instruments(
         p_aud, p_sr = sep6["piano"]
         if rms_dbfs(p_aud) > -44.0:
             if progress_cb:
-                progress_cb(0.62, f"Transcribing Piano with Transkun v2 on {dev_lbl}...")
+                progress_cb(0.62, f"Transcribing Piano stem with Transkun v2 on {dev_lbl}...")
             st = transcribe_transkun_v2(p_aud, p_sr, device=device)
-            if len(st.notes) >= 12 or not arrange_to_target:
+            if st.notes:
                 return [st]
-        # Arrange full-song melodic essence to Piano if mix lacked acoustic piano or user requested arrangement
-        return transcribe_ultra_multi(
-            audio_stereo,
-            sr,
-            device=device,
-            target_instruments=["piano"],
-            arrange_to_target=True,
-            progress_cb=progress_cb,
-        )
+        return []
 
     return transcribe_ultra_multi(
         audio_stereo,
         sr,
         device=device,
         target_instruments=targets,
-        arrange_to_target=arrange_to_target,
+        arrange_to_target=False,
         progress_cb=progress_cb,
     )
 
