@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import mido
 import numpy as np
@@ -476,6 +476,172 @@ def reconstruct_velocities_from_audio(
 
         for n, v in zip(st.notes, vels):
             n.velocity = v
+
+
+_KS_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], dtype=np.float32)
+_KS_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], dtype=np.float32)
+
+
+def estimate_scale_pitch_classes(audio_stereo: np.ndarray, sr: int) -> Tuple[Set[int], float]:
+    """Estimate dominant tonal key scale pitch classes and Krumhansl-Schmuckler confidence gap."""
+    if audio_stereo is None or audio_stereo.size == 0 or sr <= 0:
+        return set(range(12)), 0.0
+
+    import librosa
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+    if mono.size < sr:
+        return set(range(12)), 0.0
+
+    # Sample up to 90s evenly for fast, representative key estimation
+    max_samples = sr * 90
+    if mono.size > max_samples:
+        step = max(1, mono.size // max_samples)
+        mono = np.ascontiguousarray(mono[::step], dtype=np.float32)
+
+    chroma = librosa.feature.chroma_cqt(y=mono, sr=sr, hop_length=1024)
+    if chroma.shape[1] == 0:
+        return set(range(12)), 0.0
+
+    prof = np.mean(chroma, axis=1).astype(np.float32)
+    prof_z = prof - float(np.mean(prof))
+    prof_std = float(np.std(prof_z)) + 1e-8
+
+    scores: List[Tuple[float, int, bool]] = []
+    for is_min, tmpl in ((False, _KS_MAJOR), (True, _KS_MINOR)):
+        for tonic in range(12):
+            rot = np.roll(tmpl, tonic)
+            rz = rot - float(np.mean(rot))
+            rstd = float(np.std(rz)) + 1e-8
+            corr = float(np.mean(prof_z * rz)) / (prof_std * rstd)
+            scores.append((corr, tonic, is_min))
+
+    scores.sort(key=lambda x: x[0], reverse=True)
+    best_corr, best_tonic, best_min = scores[0]
+    # Compare against closest distinct non-relative/non-parallel key candidate
+    second_corr = scores[1][0] if len(scores) > 1 else 0.0
+    conf = max(0.0, best_corr - second_corr)
+
+    if best_min:
+        intervals = (0, 2, 3, 5, 7, 8, 10, 11)
+    else:
+        intervals = (0, 2, 4, 5, 7, 9, 11)
+    pcs = {(best_tonic + iv) % 12 for iv in intervals}
+    return pcs, float(conf)
+
+
+def refine_stems_with_cqt(
+    stems: List[StemTranscription],
+    audio_stereo: np.ndarray,
+    sr: int,
+    scale_pcs: Optional[Set[int]] = None,
+    key_conf: float = 0.0,
+) -> None:
+    """Reject spectral phantom notes via CQT energy & extend true audio-backed sustains."""
+    if not stems or audio_stereo is None or audio_stereo.size == 0 or sr <= 0:
+        return
+    if not any(not st.is_drum and not (32 <= st.program <= 39) and st.notes for st in stems):
+        return
+
+    import librosa
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+    if mono.size < 2048:
+        return
+
+    rms_val = float(np.sqrt(np.mean(mono * mono)))
+    stem_db = 20.0 * math.log10(max(1e-8, rms_val))
+    if rms_val < 1e-4:
+        return
+
+    hop = 512
+    fps = float(sr) / float(hop)
+    cqt = np.abs(
+        librosa.cqt(
+            y=mono,
+            sr=sr,
+            hop_length=hop,
+            fmin=float(librosa.midi_to_hz(24)),
+            n_bins=84,
+            bins_per_octave=12,
+        )
+    )
+    if cqt.shape[1] == 0:
+        return
+    cqt_db = librosa.amplitude_to_db(cqt, ref=np.max)
+    frame_max = np.max(cqt_db, axis=0)
+    n_bins, n_fr = cqt_db.shape
+    use_key_gate = bool(scale_pcs) and (key_conf >= 0.06)
+
+    for st in stems:
+        if st.is_drum or (32 <= st.program <= 39) or not st.notes:
+            continue
+
+        orig = sorted(st.notes, key=lambda n: (n.start, n.pitch))
+        refined: List[NoteEvent] = []
+
+        for n in orig:
+            b = n.pitch - 24
+            if b < 0 or b >= n_bins:
+                continue
+            f0 = max(0, min(n_fr - 1, int(round(n.start * fps))))
+            f_win1 = min(n_fr, f0 + 4)
+            f1 = max(f0 + 1, min(n_fr, int(round(max(n.end, n.start + 0.07) * fps))))
+
+            e_f0 = float(np.max(cqt_db[b, f0:f_win1]))
+            e_h2 = float(np.max(cqt_db[b + 12, f0:f_win1])) if (b + 12) < n_bins else -80.0
+            score_db = max(e_f0, e_h2 - 4.0)
+            local_pk = float(np.median(frame_max[f0:f_win1]))
+
+            # Reject ghost overtone/bleed hallucinations with weak spectral fundamental
+            if score_db < -42.0 or score_db < (local_pk - 15.5):
+                continue
+
+            dur = n.end - n.start
+            if use_key_gate and ((n.pitch % 12) not in scale_pcs) and dur < 0.16:
+                if score_db < (local_pk - 10.5):
+                    continue
+
+            # Audio-guided sustain tracking: extend chopped 60ms notes while pitch rings in audio
+            f_cur = f1
+            sus_thresh = max(-42.0, e_f0 - 10.5)
+            max_f = min(n_fr, f0 + int(4.0 * fps))
+            while f_cur < max_f:
+                if cqt_db[b, f_cur] >= sus_thresh and cqt_db[b, f_cur] >= (frame_max[f_cur] - 17.0):
+                    f_cur += 1
+                else:
+                    break
+            new_end = max(n.end, float(f_cur) / fps)
+            refined.append(NoteEvent(n.start, min(n.start + 6.0, new_end), n.pitch, n.velocity))
+
+        # Safety floor if stem is energetic but un-harmonic (keep top notes if overly pruned)
+        if stem_db > -24.0 and len(orig) >= 12 and len(refined) < max(6, int(0.30 * len(orig))):
+            continue
+
+        # Clamp same-pitch overlaps introduced by sustain extension cleanly
+        refined.sort(key=lambda x: (x.start, x.pitch))
+        last_by_p: Dict[int, NoteEvent] = {}
+        final_list: List[NoteEvent] = []
+        for rn in refined:
+            prev = last_by_p.get(rn.pitch)
+            if prev is not None:
+                if (rn.start - prev.start) < 0.045:
+                    prev.end = max(prev.end, rn.end)
+                    prev.velocity = max(prev.velocity, rn.velocity)
+                    continue
+                if prev.end > rn.start - 0.015:
+                    prev.end = max(prev.start + 0.030, rn.start - 0.015)
+            final_list.append(rn)
+            last_by_p[rn.pitch] = rn
+        st.notes = final_list
 
 
 def write_midi_file(

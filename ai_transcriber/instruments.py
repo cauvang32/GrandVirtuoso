@@ -264,6 +264,56 @@ def program_to_instrument_key(program: int, is_drum: bool) -> str:
     return "synth_lead"
 
 
+def compute_stem_acoustic_profile(
+    audio_stereo: np.ndarray,
+    sr: int,
+) -> Dict[str, float]:
+    """Measure global spectral centroid, flatness, high-freq ratio, and onset crest on a stem."""
+    if audio_stereo is None or audio_stereo.size == 0 or sr <= 0:
+        return {"rms_db": -80.0, "centroid_hz": 1500.0, "flatness": 0.0, "hf_ratio": 0.0, "onset_crest": 3.0}
+
+    import librosa
+
+    mono = (
+        0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
+        if audio_stereo.ndim == 2 and audio_stereo.shape[1] >= 2
+        else audio_stereo.reshape(-1)
+    ).astype(np.float32)
+    if mono.size < 2048:
+        return {"rms_db": -80.0, "centroid_hz": 1500.0, "flatness": 0.0, "hf_ratio": 0.0, "onset_crest": 3.0}
+
+    # Subsample long songs (> 90s) uniformly across 3 evenly spaced windows for speed
+    max_s = sr * 90
+    if mono.size > max_s:
+        chunk = sr * 30
+        a = mono[:chunk]
+        b = mono[mono.size // 2 - chunk // 2 : mono.size // 2 + chunk // 2]
+        c = mono[-chunk:]
+        mono = np.concatenate([a, b, c])
+
+    rms_val = float(np.sqrt(np.mean(mono * mono)))
+    rms_db = 20.0 * math.log10(max(1e-8, rms_val))
+    cent = float(np.median(librosa.feature.spectral_centroid(y=mono, sr=sr)))
+    flat = float(np.median(librosa.feature.spectral_flatness(y=mono)))
+    onset_env = librosa.onset.onset_strength(y=mono, sr=sr)
+    crest = float(np.percentile(onset_env, 95) / (float(np.median(onset_env)) + 1e-6)) if onset_env.size else 3.0
+
+    # High-freq energy > 3.5 kHz
+    n_fft = 2048
+    hop = 1024
+    stft_p = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop)) ** 2
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    tot_e = float(np.sum(stft_p[(freqs >= 80.0) & (freqs <= min(12000.0, 0.45 * sr))])) + 1e-9
+    hf_e = float(np.sum(stft_p[(freqs >= 3500.0) & (freqs <= min(14000.0, 0.45 * sr))]))
+    return {
+        "rms_db": rms_db,
+        "centroid_hz": cent,
+        "flatness": flat,
+        "hf_ratio": hf_e / tot_e,
+        "onset_crest": crest,
+    }
+
+
 def _analyze_stem_spectral_brightness(
     audio_stereo: np.ndarray,
     sr: int,
@@ -312,31 +362,83 @@ def _analyze_stem_spectral_brightness(
 def refine_electronic_timbre(
     stems: List[StemTranscription],
     stem_audio_map: Dict[str, Tuple[np.ndarray, int]],
+    acoustic_ctx: Optional[Dict[str, float]] = None,
 ) -> None:
-    """Sharpen GM program IDs on isolated stems for bright electronic bass & synth leads."""
+    """Sharpen GM program IDs using stem acoustic texture so synth/pop tracks never sound like buggy orchestra."""
+    ctx = acoustic_ctx or {}
+    other_cent = float(ctx.get("other_centroid", 1600.0))
+    other_flat = float(ctx.get("other_flatness", 0.0))
+    other_hf = float(ctx.get("other_hf", 0.0))
+    other_crest = float(ctx.get("other_onset_crest", 5.0))
+    bass_cent = float(ctx.get("bass_centroid", 320.0))
+    bass_flat = float(ctx.get("bass_flatness", 0.01))
+    piano_rel_db = ctx.get("piano_6s_rel_db")  # None if 6s was not evaluated
+
+    is_warm_modern_mix = (other_cent < 1450.0) and (bass_cent < 260.0)
+
     for st in stems:
         if st.is_drum or not st.notes:
             continue
 
-        # Bass: distinguish punchy electronic Synth Bass 1 (GM 38) vs Electric Bass (GM 33)
-        if 32 <= st.program <= 39 and "bass" in stem_audio_map:
-            b_aud, b_sr = stem_audio_map["bass"]
-            flat, hf = _analyze_stem_spectral_brightness(b_aud, b_sr, st.notes)
-            if flat > 0.085 or hf > 0.12:
-                st.program = 38
-                st.name = "Synth Bass"
+        durs = sorted(n.end - n.start for n in st.notes)
+        med_dur = durs[len(durs) // 2]
+        avg_pitch = sum(n.pitch for n in st.notes) / float(len(st.notes))
 
-        # Synth Leads misclassified as Strings/Brass on rapid staccato arpeggio parts in 'other'
-        elif st.program in (48, 56) and "other" in stem_audio_map:
-            durs = sorted(n.end - n.start for n in st.notes)
-            med_dur = durs[len(durs) // 2]
-            avg_pitch = sum(n.pitch for n in st.notes) / len(st.notes)
-            if med_dur < 0.34 and avg_pitch >= 62.0:
+        # 1. Bass: Synth Bass 1 (GM 38) for bright synth/EDM bass OR warm sub-heavy R&B/Pop sub-bass
+        if 32 <= st.program <= 39:
+            if "bass" in stem_audio_map:
+                b_aud, b_sr = stem_audio_map["bass"]
+                flat, hf = _analyze_stem_spectral_brightness(b_aud, b_sr, st.notes)
+                if flat > 0.085 or hf > 0.12 or (bass_cent < 245.0 and bass_flat < 0.015):
+                    st.program = 38
+                    st.name = "Synth Bass"
+
+        # 2. Coarse 'String Ensemble 1' (48) on modern warm beats -> Rhodes EP or Warm Synth Pad
+        elif st.program == 48:
+            if "other" in stem_audio_map and med_dur < 0.34 and avg_pitch >= 62.0:
                 o_aud, o_sr = stem_audio_map["other"]
                 flat, hf = _analyze_stem_spectral_brightness(o_aud, o_sr, st.notes)
                 if flat > 0.11 and hf > 0.18:
                     st.program = 81
                     st.name = "Synth Lead"
+                    continue
+            if med_dur < 0.28 and other_cent < 1650.0:
+                st.program = 4
+                st.name = "Electric Piano"
+                st.is_piano = False
+            elif other_cent < 1450.0 and other_crest < 4.5:
+                st.program = 89
+                st.name = "Warm Synth Pad"
+
+        # 3. Phantom Acoustic Grand Piano when htdemucs_6s['piano'] is silent on warm synth/Rhodes mixes
+        elif st.program <= 1 and piano_rel_db is not None and float(piano_rel_db) < -20.0 and is_warm_modern_mix:
+            st.program = 4
+            st.name = "Electric Piano"
+            st.is_piano = False
+
+        # 4. Harsh 'Distortion Guitar' (30) -> Clean Electric Guitar (27) unless genuinely distorted
+        elif st.program in (29, 30):
+            if not (other_flat > 0.055 and other_hf > 0.22):
+                st.program = 27
+                st.name = "Clean Electric Guitar"
+
+        # 5. Bright Steel Acoustic Guitar (25) when strummed bright
+        elif st.program == 24 and other_cent > 1900.0:
+            st.program = 25
+            st.name = "Acoustic Guitar (Steel)"
+
+        # 6. Screeching Piccolo (72) -> Concert Flute (73) unless register is genuinely Piccolo-high
+        elif st.program == 72 and avg_pitch <= 84.0:
+            st.program = 73
+            st.name = "Flute"
+
+        # 7. Bright Brass staccato arpeggio -> Synth Lead
+        elif st.program == 56 and "other" in stem_audio_map and med_dur < 0.34 and avg_pitch >= 62.0:
+            o_aud, o_sr = stem_audio_map["other"]
+            flat, hf = _analyze_stem_spectral_brightness(o_aud, o_sr, st.notes)
+            if flat > 0.11 and hf > 0.18:
+                st.program = 81
+                st.name = "Synth Lead"
 
 
 def arrange_melody_to_target(
@@ -525,7 +627,7 @@ def consolidate_scattered_tracks(
             kept_pass2.append(primary)
         mel_stems = kept_pass2
 
-    # Pass 3: fold only genuine micro-glitches (< 12 notes & < 1.0%) into parent stem — never delete notes!
+    # Pass 3: fold tiny/scattered fragments cleanly into parent stem (protect genuine solo voices)
     total_mel = sum(len(s.notes) for s in mel_stems)
     if total_mel > 0 and len(mel_stems) > 1:
         largest_bass = max(
@@ -533,8 +635,8 @@ def consolidate_scattered_tracks(
             key=lambda s: len(s.notes),
             default=None,
         )
-        largest_piano = max(
-            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "piano"),
+        largest_keys = max(
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) in ("piano", "electric_piano")),
             key=lambda s: len(s.notes),
             default=None,
         )
@@ -542,9 +644,12 @@ def consolidate_scattered_tracks(
         majors: List[StemTranscription] = []
         scatters: List[StemTranscription] = []
         for st in mel_stems:
-            is_protected = (st is largest_bass) or (st is largest_piano)
+            is_protected = (st is largest_bass) or (st is largest_keys)
+            fk = program_to_instrument_key(st.program, False)
+            span_sec = (max(n.end for n in st.notes) - min(n.start for n in st.notes)) if st.notes else 0.0
+            is_real_solo = fk in ("reeds", "winds", "vocals", "synth_lead", "electric_guitar") and len(st.notes) >= 20 and span_sec >= 8.0
             frac = len(st.notes) / float(total_mel)
-            if not is_protected and len(st.notes) < 12 and frac < 0.010:
+            if not is_protected and not is_real_solo and (len(st.notes) < 24 or frac < 0.025):
                 scatters.append(st)
             else:
                 majors.append(st)
@@ -567,7 +672,7 @@ def consolidate_scattered_tracks(
             default=None,
         )
         p_top = max(
-            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "piano"),
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) in ("piano", "electric_piano")),
             key=lambda s: len(s.notes),
             default=None,
         )

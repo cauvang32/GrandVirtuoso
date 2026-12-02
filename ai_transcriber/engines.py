@@ -14,6 +14,7 @@ from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 from .instruments import (
     TARGET_BY_KEY,
     arrange_melody_to_target,
+    compute_stem_acoustic_profile,
     consolidate_scattered_tracks,
     is_auto_instrument_selection,
     parse_instrument_selection,
@@ -24,7 +25,9 @@ from .postprocess import (
     NoteEvent,
     PedalEvent,
     StemTranscription,
+    estimate_scale_pitch_classes,
     reconstruct_velocities_from_audio,
+    refine_stems_with_cqt,
     stitch_stuttered_notes,
 )
 from .separator import rms_dbfs, separate_stems_htdemucs_6s, separate_stems_htdemucs_ft
@@ -366,8 +369,8 @@ def _extract_mono_pitch(
 
 
 def _extract_sub_bass_notes(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent]:
-    """Onset-aware monophonic low-register tracker (24..60 MIDI) for pure EDM/synth sub-bass & bass stems."""
-    if audio_stereo.size == 0 or sr <= 0 or rms_dbfs(audio_stereo) <= -44.0:
+    """High-res 8192-STFT harmonic-summed bass tracker (24..60 MIDI) eliminating low-Hz pitch wobble."""
+    if audio_stereo.size == 0 or sr <= 0 or rms_dbfs(audio_stereo) <= -54.0:
         return []
 
     import librosa
@@ -393,21 +396,38 @@ def _extract_sub_bass_notes(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent
     mono_22k = mono_22k * np.float32(min(10.0, 0.70 / peak))
 
     hop = 256
-    f0, voiced_flag, _ = librosa.pyin(
-        mono_22k,
-        fmin=float(librosa.midi_to_hz(24)),
-        fmax=float(librosa.midi_to_hz(60)),
-        sr=work_sr,
-        frame_length=2048,
-        hop_length=hop,
-    )
+    n_fft = 8192 if mono_22k.size >= 8192 else 4096
+    mag = np.abs(librosa.stft(mono_22k, n_fft=n_fft, hop_length=hop, window="hann"))
     rms = librosa.feature.rms(y=mono_22k, frame_length=2048, hop_length=hop)[0]
-    n_frames = min(len(f0), len(voiced_flag), len(rms))
-    if n_frames == 0:
+    n_fr = min(mag.shape[1], len(rms))
+    if n_fr == 0:
         return []
 
-    rms_thresh = max(0.015, 0.14 * float(np.percentile(rms[:n_frames], 92)))
-    times = librosa.frames_to_time(np.arange(n_frames), sr=work_sr, hop_length=hop)
+    df = float(work_sr) / float(n_fft)
+    n_bins = mag.shape[0]
+    pitches = list(range(24, 61))
+    scores = np.zeros((len(pitches), n_fr), dtype=np.float32)
+
+    def _band_peak(bin_f: float) -> np.ndarray:
+        b = int(round(bin_f))
+        b0 = max(1, min(n_bins - 1, b - 1))
+        b1 = max(b0 + 1, min(n_bins, b + 2))
+        return np.max(mag[b0:b1, :n_fr], axis=0)
+
+    for idx, p in enumerate(pitches):
+        f0 = 440.0 * (2.0 ** ((p - 69) / 12.0))
+        e1 = _band_peak(f0 / df)
+        e2 = _band_peak((2.0 * f0) / df)
+        e3 = _band_peak((3.0 * f0) / df)
+        sc = e1 + 0.55 * e2 + 0.25 * e3
+        # Guard against phantom sub-octave lock when 2*f0 overwhelms true f0
+        if p < 31:
+            sub_phantom = e2 > (2.2 * e1 + 1e-6)
+            sc = np.where(sub_phantom, sc * 0.55, sc)
+        scores[idx] = sc
+
+    rms_thresh = max(0.015, 0.14 * float(np.percentile(rms[:n_fr], 92)))
+    times = librosa.frames_to_time(np.arange(n_fr), sr=work_sr, hop_length=hop)
 
     try:
         onset_arr = librosa.onset.onset_detect(
@@ -422,38 +442,36 @@ def _extract_sub_bass_notes(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent
     except Exception:
         onset_frames = set()
 
-    # Quantize voiced frames & apply 5-frame median filter over contiguous voiced runs
-    raw_pitches: List[Optional[int]] = [None] * n_frames
-    for i in range(n_frames):
-        freq = f0[i]
-        voiced = bool(voiced_flag[i])
-        r = float(rms[i])
-        if voiced and np.isfinite(freq) and freq > 0.0 and r >= rms_thresh:
-            p = int(round(librosa.hz_to_midi(freq)))
-            if 24 <= p <= 60:
-                raw_pitches[i] = p
+    best_idx = np.argmax(scores, axis=0)
+    raw_pitches: List[Optional[int]] = [
+        pitches[int(best_idx[i])] if float(rms[i]) >= rms_thresh else None
+        for i in range(n_fr)
+    ]
 
+    # 9-frame (~105ms) median filter over voiced runs
     smoothed_pitches: List[Optional[int]] = list(raw_pitches)
     run_start: Optional[int] = None
-    for i in range(n_frames + 1):
-        active = i < n_frames and raw_pitches[i] is not None
+    for i in range(n_fr + 1):
+        active = i < n_fr and raw_pitches[i] is not None
         if active and run_start is None:
             run_start = i
         elif not active and run_start is not None:
             for k in range(run_start, i):
-                w0 = max(run_start, k - 2)
-                w1 = min(i, k + 3)
+                w0 = max(run_start, k - 4)
+                w1 = min(i, k + 5)
                 win_vals = sorted(raw_pitches[j] for j in range(w0, w1) if raw_pitches[j] is not None)
                 if win_vals:
                     smoothed_pitches[k] = win_vals[len(win_vals) // 2]
             run_start = None
 
+    # Hysteresis: avoid 1-3 frame pitch jitter unless backed by an onset
     notes: List[NoteEvent] = []
     cur_pitch: Optional[int] = None
     cur_start = 0.0
     cur_rms: List[float] = []
 
-    for i in range(n_frames):
+    i = 0
+    while i < n_fr:
         p = smoothed_pitches[i]
         t = float(times[i])
         r = float(rms[i])
@@ -462,33 +480,49 @@ def _extract_sub_bass_notes(audio_stereo: np.ndarray, sr: int) -> List[NoteEvent
                 cur_pitch = p
                 cur_start = t
                 cur_rms = [r]
-            elif p == cur_pitch and not (i in onset_frames and (t - cur_start) >= 0.09):
-                cur_rms.append(r)
+            elif p == cur_pitch:
+                if i in onset_frames and (t - cur_start) >= 0.11:
+                    if t - cur_start >= 0.10:
+                        vel = max(56, min(110, int(round(54 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+                        notes.append(NoteEvent(cur_start, max(cur_start + 0.09, t - 0.008), cur_pitch, vel))
+                    cur_start = t
+                    cur_rms = [r]
+                else:
+                    cur_rms.append(r)
             else:
-                if t - cur_start >= 0.08:
-                    vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
-                    notes.append(NoteEvent(cur_start, max(cur_start + 0.08, t - 0.008), cur_pitch, vel))
-                cur_pitch = p
-                cur_start = t
-                cur_rms = [r]
+                # Require new pitch to hold >= 4 frames (~46ms) to suppress single-frame wobble
+                hold = 1
+                while i + hold < n_fr and smoothed_pitches[i + hold] == p and hold < 4:
+                    hold += 1
+                has_onset = any((i + off) in onset_frames for off in range(-2, 3))
+                if hold >= 4 or (hold >= 2 and has_onset):
+                    if t - cur_start >= 0.10:
+                        vel = max(56, min(110, int(round(54 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+                        notes.append(NoteEvent(cur_start, max(cur_start + 0.09, t - 0.008), cur_pitch, vel))
+                    cur_pitch = p
+                    cur_start = t
+                    cur_rms = [r]
+                else:
+                    cur_rms.append(r)
         elif cur_pitch is not None:
-            if t - cur_start >= 0.08:
-                vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+            if t - cur_start >= 0.10:
+                vel = max(56, min(110, int(round(54 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
                 notes.append(NoteEvent(cur_start, t, cur_pitch, vel))
             cur_pitch = None
             cur_rms = []
+        i += 1
 
     if cur_pitch is not None:
         end_t = float(times[-1]) + float(hop) / float(work_sr)
-        if end_t - cur_start >= 0.08:
-            vel = max(52, min(108, int(round(52 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
+        if end_t - cur_start >= 0.10:
+            vel = max(56, min(110, int(round(54 + min(1.0, float(np.mean(cur_rms)) * 2.2) * 56))))
             notes.append(NoteEvent(cur_start, end_t, cur_pitch, vel))
 
     notes = stitch_stuttered_notes(notes, program=33, is_drum=False)
     mono_out: List[NoteEvent] = []
     for bn in sorted(notes, key=lambda n: n.start):
         if mono_out and bn.start < mono_out[-1].end:
-            mono_out[-1].end = max(mono_out[-1].start + 0.03, bn.start - 0.008)
+            mono_out[-1].end = max(mono_out[-1].start + 0.04, bn.start - 0.008)
         mono_out.append(bn)
     return mono_out
 
@@ -786,8 +820,8 @@ def _infer_yourmt3_with_bundle(
 
     if normalize_quiet:
         peak = float(np.max(np.abs(mono)))
-        if 0.004 < peak < 0.45:
-            mono = mono * np.float32(min(8.0, 0.55 / peak))
+        if 0.008 < peak < 0.45 and rms_dbfs(mono) > -30.0:
+            mono = mono * np.float32(min(3.5, 0.48 / peak))
 
     mono_16k = soxr.resample(mono, sr, 16000).astype(np.float32) if sr != 16000 else np.ascontiguousarray(mono, dtype=np.float32)
     features = adapter.preprocess(mono_16k, sr=16000)
@@ -890,6 +924,16 @@ def _filter_non_duplicate_notes(
     return out
 
 
+def _drum_piece_group(pitch: int) -> str:
+    if pitch in (35, 36):
+        return "kick"
+    if pitch in (37, 38, 39, 40):
+        return "snare"
+    if pitch in (42, 44, 46):
+        return "hat"
+    return "other"
+
+
 def _fuse_full_mix_stems(
     collected: List[StemTranscription],
     mix_stems: List[StemTranscription],
@@ -910,15 +954,29 @@ def _fuse_full_mix_stems(
             if not (32 <= s.program <= 39):
                 all_isolated_mel.extend(s.notes)
 
+    drum_groups_exist: Dict[str, List[NoteEvent]] = defaultdict(list)
+    for dn in drum_existing:
+        drum_groups_exist[_drum_piece_group(dn.pitch)].append(dn)
+
     for ms in mix_stems:
         if not ms.notes:
             continue
         if ms.is_drum:
-            if len(drum_existing) < max(8, int(0.45 * len(ms.notes))):
-                extra_d = _filter_non_duplicate_notes(drum_existing, ms.notes, tol_sec=0.045)
-                if extra_d:
-                    collected.append(StemTranscription("Drum Kit", 0, 9, notes=extra_d, is_drum=True))
-                    drum_existing.extend(extra_d)
+            mix_groups: Dict[str, List[NoteEvent]] = defaultdict(list)
+            for dn in ms.notes:
+                mix_groups[_drum_piece_group(dn.pitch)].append(dn)
+            extra_all: List[NoteEvent] = []
+            for grp, m_notes in mix_groups.items():
+                ex_grp = drum_groups_exist.get(grp, [])
+                # Per-piece rescue so missing kicks (35/36) or snares (38/40) are always recovered!
+                if len(ex_grp) < max(6, int(0.55 * len(m_notes))):
+                    add_d = _filter_non_duplicate_notes(ex_grp, m_notes, tol_sec=0.045)
+                    if add_d:
+                        extra_all.extend(add_d)
+                        drum_groups_exist[grp].extend(add_d)
+            if extra_all:
+                collected.append(StemTranscription("Drum Kit", 0, 9, notes=extra_all, is_drum=True))
+                drum_existing.extend(extra_all)
             continue
 
         if 32 <= ms.program <= 39:
@@ -945,7 +1003,8 @@ def _fuse_full_mix_stems(
                 overlap_ratio = 1.0 - (len(non_cross) / float(len(extra)))
                 if (not is_pad_or_string) or overlap_ratio >= 0.70:
                     extra = non_cross
-            if len(extra) >= 4:
+            min_new = 8 if fk in ("reeds", "winds", "vocals") else 16
+            if len(extra) >= min_new:
                 collected.append(
                     StemTranscription(
                         name=ms.name,
@@ -998,30 +1057,31 @@ def _upgrade_piano_with_transkun(
     mix_db: float,
     device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
-) -> None:
-    """When Piano is prominent in Auto-Mode, upgrade Piano clarity via htdemucs_6s + Transkun v2."""
+) -> Optional[float]:
+    """When Piano is prominent in Auto-Mode, check htdemucs_6s['piano'] and upgrade with Transkun v2 if present."""
     piano_stems = [s for s in merged if not s.is_drum and s.program in (0, 1) and s.notes]
     if not piano_stems:
-        return
+        return None
     total_mel = sum(len(s.notes) for s in merged if not s.is_drum)
     piano_cnt = sum(len(s.notes) for s in piano_stems)
     if piano_cnt < 45 or piano_cnt < int(0.16 * max(1, total_mel)):
-        return
+        return None
 
     if progress_cb:
-        progress_cb(0.83, "Isolating & upgrading Concert Piano clarity (HTDemucs_6s + Transkun v2)...")
+        progress_cb(0.83, "Checking dedicated Piano stem & upgrading clarity (HTDemucs_6s + Transkun v2)...")
     try:
         stems_6s = separate_stems_htdemucs_6s(audio_stereo, sr, device=device)
         if "piano" not in stems_6s:
-            return
+            return None
         p_aud, p_sr = stems_6s["piano"]
         del stems_6s
         p_db = rms_dbfs(p_aud)
+        rel_db = float(p_db - mix_db)
         if p_db <= max(-32.0, mix_db - 18.0):
-            return
+            return rel_db
         tk = transcribe_transkun_v2(p_aud, p_sr, device=device)
         if not tk or len(tk.notes) < 25:
-            return
+            return rel_db
         reconstruct_velocities_from_audio([tk], p_aud, p_sr, mix_ref_db=mix_db, stem_rms_db=p_db)
 
         primary = piano_stems[0]
@@ -1030,8 +1090,9 @@ def _upgrade_piano_with_transkun(
         primary.notes = combined
         primary.pedals = list(tk.pedals)
         primary.is_piano = True
+        return rel_db
     except Exception:
-        return
+        return None
 
 
 def _recover_melodic_gaps_transkun(
@@ -1177,6 +1238,21 @@ def transcribe_ultra_multi(
 
     collected: List[StemTranscription] = []
     mix_db = rms_dbfs(audio_stereo)
+    drumless_full = np.zeros((0, 2), dtype=np.float32)
+    full_sr = sr
+    scale_pcs: Optional[set] = None
+    key_conf: float = 0.0
+    acoustic_ctx: Dict[str, float] = {}
+
+    if target_set is None:
+        drumless_full, full_sr = _sum_aligned_stems(
+            stems_ft.get("vocals", (np.zeros((0, 2), dtype=np.float32), sr)),
+            stems_ft.get("bass", (np.zeros((0, 2), dtype=np.float32), sr)),
+            stems_ft.get("other", (np.zeros((0, 2), dtype=np.float32), sr)),
+        )
+        if drumless_full.size > 0:
+            scale_pcs, key_conf = estimate_scale_pitch_classes(drumless_full, full_sr)
+
     try:
         stem_aud_map: Dict[str, Tuple[np.ndarray, int]] = {}
         got_bass_notes = False
@@ -1197,14 +1273,17 @@ def transcribe_ultra_multi(
                     reconstruct_velocities_from_audio([ds], d_aud, d_sr, mix_ref_db=mix_db, stem_rms_db=d_db)
                     collected.append(ds)
 
-        # 2. Bass stem (hybrid YourMT3+ plucked bass + onset-aware low sub-bass tracker)
+        # 2. Bass stem (hybrid YourMT3+ plucked bass + 8192-STFT harmonic-summed sub-bass tracker)
         if need_bass and "bass" in stems_ft:
             b_aud, b_sr = stems_ft["bass"]
             b_db = rms_dbfs(b_aud)
-            if b_db > -44.0:
+            if b_db > -52.0:
                 if progress_cb:
                     progress_cb(0.52, f"Transcribing isolated Bass / Synth Bass on {dev_lbl}...")
                 stem_aud_map["bass"] = (b_aud, b_sr)
+                b_prof = compute_stem_acoustic_profile(b_aud, b_sr)
+                acoustic_ctx["bass_centroid"] = b_prof["centroid_hz"]
+                acoustic_ctx["bass_flatness"] = b_prof["flatness"]
                 b_stems = _infer_yourmt3_with_bundle(bundle, b_aud, b_sr, profile)
                 raw_bass = sorted(
                     [n for s in b_stems if not s.is_drum for n in s.notes if 24 <= n.pitch <= 64],
@@ -1212,12 +1291,11 @@ def transcribe_ultra_multi(
                 )
                 sub_bass = _extract_sub_bass_notes(b_aud, b_sr)
                 mono_bass = _fuse_bass_notes(raw_bass, sub_bass)
-                if mono_bass:
+                if len(mono_bass) >= 4:
                     got_bass_notes = True
                     bs = StemTranscription(
                         name="Electric Bass", program=33, channel=0, notes=mono_bass, is_drum=False
                     )
-                    refine_electronic_timbre([bs], stem_aud_map)
                     reconstruct_velocities_from_audio([bs], b_aud, b_sr, mix_ref_db=mix_db, stem_rms_db=b_db)
                     collected.append(bs)
 
@@ -1227,8 +1305,13 @@ def transcribe_ultra_multi(
             o_db = rms_dbfs(o_aud)
             if o_db > -44.0:
                 if progress_cb:
-                    progress_cb(0.62, f"Transcribing Piano, Synths, Guitars & Orchestra on {dev_lbl}...")
+                    progress_cb(0.62, f"Transcribing Keys, Synths, Guitars & Ensembles on {dev_lbl}...")
                 stem_aud_map["other"] = (o_aud, o_sr)
+                o_prof = compute_stem_acoustic_profile(o_aud, o_sr)
+                acoustic_ctx["other_centroid"] = o_prof["centroid_hz"]
+                acoustic_ctx["other_flatness"] = o_prof["flatness"]
+                acoustic_ctx["other_hf"] = o_prof["hf_ratio"]
+                acoustic_ctx["other_onset_crest"] = o_prof["onset_crest"]
                 o_stems = _infer_yourmt3_with_bundle(bundle, o_aud, o_sr, profile)
                 kept_other: List[StemTranscription] = []
                 for s in o_stems:
@@ -1239,7 +1322,7 @@ def transcribe_ultra_multi(
                         continue
                     kept_other.append(s)
                 if kept_other:
-                    refine_electronic_timbre(kept_other, stem_aud_map)
+                    refine_stems_with_cqt(kept_other, o_aud, o_sr, scale_pcs=scale_pcs, key_conf=key_conf)
                     reconstruct_velocities_from_audio(kept_other, o_aud, o_sr, mix_ref_db=mix_db, stem_rms_db=o_db)
                     collected.extend(kept_other)
 
@@ -1267,14 +1350,16 @@ def transcribe_ultra_multi(
                             StemTranscription("Lead Vocals", 53, 0, notes=mono_v, is_drum=False)
                         ]
                 if kept_vocal_stems:
+                    refine_stems_with_cqt(kept_vocal_stems, v_aud, v_sr, scale_pcs=scale_pcs, key_conf=key_conf)
                     reconstruct_velocities_from_audio(kept_vocal_stems, v_aud, v_sr, mix_ref_db=mix_db, stem_rms_db=voc_db)
                     collected.extend(kept_vocal_stems)
 
-        # 5. Full-Mix Complementary Pass (captures Guitars, Synth Pads, Organs, Reeds missed by stem isolation)
+        # 5. Full-Mix Complementary Pass (captures missed Kicks/Snares, Guitars, Keys, Reeds)
         if target_set is None:
             if progress_cb:
-                progress_cb(0.79, f"Fusing Full-Mix instrument detection on {dev_lbl}...")
+                progress_cb(0.79, f"Fusing Full-Mix drums & instrument detection on {dev_lbl}...")
             mix_stems = _infer_yourmt3_with_bundle(bundle, audio_stereo, sr, profile, normalize_quiet=False)
+            refine_stems_with_cqt(mix_stems, drumless_full if drumless_full.size > 0 else audio_stereo, full_sr, scale_pcs=scale_pcs, key_conf=key_conf)
             reconstruct_velocities_from_audio(mix_stems, audio_stereo, sr, mix_ref_db=mix_db, stem_rms_db=mix_db - 6.0)
             _fuse_full_mix_stems(collected, mix_stems, got_bass_notes)
     finally:
@@ -1287,18 +1372,17 @@ def transcribe_ultra_multi(
     if not merged:
         merged = transcribe_yourmt3_multi(audio_stereo, sr, device=device, progress_cb=progress_cb)
 
-    # 5b. High-res Transkun v2 Piano clarity upgrade + cross-stem bleed dedup (Auto-Mode)
+    # 5b. High-res Transkun v2 Piano clarity upgrade + acoustic timbre sharpening + cross-stem bleed dedup
     if target_set is None:
-        _upgrade_piano_with_transkun(merged, audio_stereo, sr, mix_db, device=device, progress_cb=progress_cb)
+        piano_rel = _upgrade_piano_with_transkun(merged, audio_stereo, sr, mix_db, device=device, progress_cb=progress_cb)
+        if piano_rel is not None:
+            acoustic_ctx["piano_6s_rel_db"] = piano_rel
+        refine_electronic_timbre(merged, stem_aud_map, acoustic_ctx=acoustic_ctx)
+        merged = _merge_stems_by_program(merged)
         _dedupe_cross_stem_bleed(merged)
 
     # 6. Active-Audio Melodic Silence-Gap Recovery (fill any >= 1.0s silent holes with Transkun v2)
     if target_set is None:
-        drumless_full, full_sr = _sum_aligned_stems(
-            stems_ft.get("vocals", (np.zeros((0, 2), dtype=np.float32), sr)),
-            stems_ft.get("bass", (np.zeros((0, 2), dtype=np.float32), sr)),
-            stems_ft.get("other", (np.zeros((0, 2), dtype=np.float32), sr)),
-        )
         if drumless_full.size > 0:
             active_wins = compute_active_windows(drumless_full, full_sr, win_sec=0.5, thresh_db=-34.0)
             mel_all = sorted([n for s in merged if not s.is_drum for n in s.notes], key=lambda x: x.start)
@@ -1319,13 +1403,15 @@ def transcribe_ultra_multi(
                 try:
                     rec_notes, rec_pedals = _recover_melodic_gaps_transkun(drumless_full, full_sr, long_gaps, device=device)
                     if rec_notes:
-                        rec_stem = StemTranscription("Grand Piano", 0, 0, notes=rec_notes, pedals=rec_pedals, is_piano=True)
-                        reconstruct_velocities_from_audio([rec_stem], drumless_full, full_sr)
-                        piano_tgt = next((s for s in merged if not s.is_drum and s.program == 0), None)
-                        if piano_tgt is not None:
-                            piano_tgt.notes.extend(rec_stem.notes)
-                            piano_tgt.notes.sort(key=lambda n: (n.start, n.pitch))
-                            piano_tgt.pedals.extend(rec_stem.pedals)
+                        rec_prog = 4 if (acoustic_ctx.get("piano_6s_rel_db", 0.0) < -20.0) else 0
+                        rec_name = "Electric Piano" if rec_prog == 4 else "Grand Piano"
+                        rec_stem = StemTranscription(rec_name, rec_prog, 0, notes=rec_notes, pedals=rec_pedals, is_piano=(rec_prog == 0))
+                        reconstruct_velocities_from_audio([rec_stem], drumless_full, full_sr, mix_ref_db=mix_db, stem_rms_db=rms_dbfs(drumless_full))
+                        keys_tgt = next((s for s in merged if not s.is_drum and s.program in (0, 1, 2, 4, 5)), None)
+                        if keys_tgt is not None:
+                            keys_tgt.notes.extend(rec_stem.notes)
+                            keys_tgt.notes.sort(key=lambda n: (n.start, n.pitch))
+                            keys_tgt.pedals.extend(rec_stem.pedals)
                         else:
                             merged.insert(0, rec_stem)
                 except Exception:
@@ -1335,7 +1421,7 @@ def transcribe_ultra_multi(
         progress_cb(0.90, "Polishing & organizing multi-instrument tracks...")
 
     if target_set is None:
-        return consolidate_scattered_tracks(merged, max_melodic_tracks=14)
+        return consolidate_scattered_tracks(merged, max_melodic_tracks=7)
 
     matched = [s for s in merged if program_to_instrument_key(s.program, s.is_drum) in target_set]
     if arrange_to_target and targets is not None:
