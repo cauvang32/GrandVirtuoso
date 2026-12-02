@@ -33,7 +33,7 @@ Everything needed to open and play `.mid` / `.midi` files is pre-bundled inside 
 
 ### Step 3: Download Free Studio SoundFonts, Plugins, Sheet PDF & AI (1 Click Inside the App)
 You do **not** have to hunt for SoundFonts, VST plugins, or install Python manually:
-1. Click **`Get Add-ons`** in the top header bar (or **`Download Free SoundFonts & VST3/CLAP Plugins...`** in the right-hand **VST & Banks** panel).
+1. Click **`Studio Tools ▾ → Get Add-ons (SoundFonts, VST, AI)...`** in the top header bar (or **`Download Free SoundFonts & VST3/CLAP Plugins...`** in the right-hand **VST & Banks** panel).
 2. Click **`Install Recommended Pack`** to automatically download & install:
    - **YDP Concert Grand Piano** (113 MB SF2 — warm concert grand piano)
    - **MuseScore General (.sf3)** & **GeneralUser GS v2.0 (.sf2)** (full 128-instrument GM + drum banks)
@@ -85,7 +85,7 @@ Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmp
    *(If FUSE is unavailable in your container or kernel, run `./GrandVirtuoso-Linux-x86_64.AppImage --appimage-extract-and-run`.)*
 
 ### Step 3: Install Add-ons Inside the App
-- Click **`Get Add-ons`** in the header bar to 1-click install **YDP Concert Grand**, **Salamander Grand Piano V3**, **GeneralUser GS**, **FluidR3 GM**, **Sonatina Symphonic Orchestra**, **Dragonfly Reverb**, **Surge XT**, **LilyPond 2.24.4**, and the **AI Audio-to-MIDI Engine** + checkpoints into `~/.local/share/grandvirtuoso/` (ready immediately without restarting).
+- Click **`Studio Tools ▾ → Get Add-ons (SoundFonts, VST, AI)...`** in the header bar to 1-click install **YDP Concert Grand**, **Salamander Grand Piano V3**, **GeneralUser GS**, **FluidR3 GM**, **Sonatina Symphonic Orchestra**, **Dragonfly Reverb**, **Surge XT**, **LilyPond 2.24.4**, and the **AI Audio-to-MIDI Engine** + checkpoints into `~/.local/share/grandvirtuoso/` (ready immediately without restarting).
 
 ---
 
@@ -127,11 +127,11 @@ Choose a preset directly from **VST & Banks → Studio Rig Preset**, or configur
 ## 4. Using GrandVirtuoso Studio (GUI & CLI)
 
 ### GUI Workflow
-- **Play MIDI:** Drag & drop any `.mid` / `.midi` file onto the window (or click **`Open MIDI`** / **`Add Folder`**). Pick a **Studio Rig Preset** in the **VST & Banks** tab, or customize SoundFonts, VST3/CLAP overrides, Reverb presets, Humanizer, and Track Mixer controls.
-- **Convert MP3/Audio → MIDI:** Click **`AI MP3 → MIDI`** (or drop an `.mp3`/`.wav`/`.flac`/`.ogg`/`.m4a` onto the window), choose Solo Piano / Target Instruments / Dual-AI Ensemble / Full-Song Multi-Instrument, and click Start.
-- **Convert PDF Sheet → MIDI:** Click **`PDF → MIDI`** (or drop a `.pdf` sheet music file onto the window), select pages/BPM/scan enhancement, and convert directly into MIDI + editable `.musicxml`.
-- **Export Sheet PDF:** Click **`Sheet PDF`** to render readable piano or full-score sheet music (plus optional `.musicxml`).
-- **Render Studio Audio:** Click **`Export Audio`** to render 24-bit WAV, lossless FLAC, or 320 kbps MP3.
+- **Play MIDI & Persistent History:** Drag & drop any `.mid` / `.midi` file onto the window (or click **`Open MIDI`**). Opened and transcribed pieces are saved automatically in the left **`Recent`** history sidebar (switch between **`Recent`** and **`Folders`** at the top of the sidebar, remove individual entries, or click Clear History). Pick a **Studio Rig Preset** in the **VST & Banks** tab, or customize SoundFonts, VST3/CLAP overrides, Reverb presets, Humanizer, and Track Mixer controls.
+- **Convert MP3/Audio → MIDI:** Click **`Studio Tools ▾ → AI MP3 / Audio → MIDI...`** (or drop an `.mp3`/`.wav`/`.flac`/`.ogg`/`.m4a` onto the window), choose Solo Piano / Target Instruments / Dual-AI Ensemble / Full-Song Multi-Instrument, and click Start.
+- **Convert PDF Sheet → MIDI:** Click **`Studio Tools ▾ → AI PDF Sheet → MIDI...`** (or drop a `.pdf` sheet music file onto the window), select pages/BPM/scan enhancement, and convert directly into MIDI + editable `.musicxml`.
+- **Export Sheet PDF:** Click **`Studio Tools ▾ → Engrave Sheet Music PDF...`** to render readable piano or full-score sheet music (plus optional `.musicxml`).
+- **Render Studio Audio:** Click **`Studio Tools ▾ → Export Studio Audio (WAV / FLAC / MP3)...`** to render 24-bit WAV, lossless FLAC, or 320 kbps MP3.
 
 ### Keyboard Shortcuts (Player)
 - `Space`: Play / Pause
@@ -250,7 +250,7 @@ git push origin v2.0.0
 ## 8. Troubleshooting FAQ
 
 - **No sound when playing MIDI on Windows/Linux:**
-  Open **Get Add-ons** and confirm at least one SoundFont is installed (`MuseScore_General.sf3` is pre-bundled in releases), then check that **Concert Piano SoundFont** and **Orchestra & Band GM Bank** in the right panel are not `"None"`.
+  Open **Studio Tools ▾ → Get Add-ons...** and confirm at least one SoundFont is installed (`MuseScore_General.sf3` is pre-bundled in releases), then check that **Concert Piano SoundFont** and **Orchestra & Band GM Bank** in the right panel are not `"None"`.
 - **Windows Defender SmartScreen warning on `GrandVirtuoso.vbs` / `.bat`:**
   Click **More info** → **Run anyway**. Ensure you extracted the `.zip` into a normal folder first.
 - **`AI MP3 → MIDI` says `ffmpeg` failed or audio won't decode:**

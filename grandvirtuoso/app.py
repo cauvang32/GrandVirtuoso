@@ -66,12 +66,16 @@ def fmt_time(sec: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+MAX_RECENT_FILES = 50
+
+
 class LibraryEntry:
-    def __init__(self, filepath: str) -> None:
-        self.filepath = filepath
-        self.filename = os.path.basename(filepath)
+    def __init__(self, filepath: str, duration_str: str = "") -> None:
+        self.filepath = os.path.realpath(filepath)
+        self.filename = os.path.basename(self.filepath)
         self.title = os.path.splitext(self.filename)[0].replace("_", " ")
-        self.duration_str = ""
+        self.parent_dir = os.path.basename(os.path.dirname(self.filepath))
+        self.duration_str = duration_str
 
 
 class GrandVirtuosoWindow(Adw.ApplicationWindow):
@@ -109,9 +113,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._load_saved_humanizer()
 
         self._library: List[LibraryEntry] = []
+        self._recent_entries: List[LibraryEntry] = []
+        self._folder_entries: List[LibraryEntry] = []
+        self._recent_files: List[str] = []
+        self._recent_meta: Dict[str, str] = {}
         self._midi_folders: List[str] = []
+        self._sidebar_mode: str = "recent"
         self._filtered_indices: List[int] = []
         self._current_song_idx: int = -1
+        self._current_song_path: Optional[str] = None
         self._current_midi: Optional[ParsedMidi] = None
         self._loop_enabled = False
         self._shuffle_enabled = False
@@ -125,17 +135,21 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._updating_ui = False
         self._slider_updaters: Dict[str, Tuple[Gtk.Scale, Gtk.Label, Callable[[float], str]]] = {}
 
+        # Load saved history & folders BEFORE _build_ui() / _init_default_master_fx(),
+        # because initializing dropdown defaults triggers _save_settings().
+        self._load_saved_recent_history()
+        folders = self._settings.get("folders", [])
+        if not isinstance(folders, list):
+            folders = []
+        self._midi_folders = [os.path.realpath(f) for f in folders if isinstance(f, str) and os.path.isdir(f)]
+
         self._build_ui()
         self._apply_dsp_to_sliders()
         self._init_default_master_fx()
         self._setup_dnd()
         self._setup_shortcuts()
 
-        # Start blank by default unless user previously added folders or passed CLI files
-        folders = self._settings.get("folders", [])
-        if not isinstance(folders, list):
-            folders = []
-        self._midi_folders: List[str] = [f for f in folders if isinstance(f, str) and os.path.isdir(f)]
+        # Start blank by default unless user previously opened MIDIs, added folders, or passed CLI files
         self._rescan_library()
 
         if initial_files:
@@ -143,6 +157,32 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         self._timer_id = GLib.timeout_add(16, self._on_ui_tick)
         self.connect("close-request", self._on_close_request)
+
+    def _load_saved_recent_history(self) -> None:
+        raw_recent = self._settings.get("recent_files", [])
+        raw_meta = self._settings.get("recent_meta", {})
+        if isinstance(raw_meta, dict):
+            self._recent_meta = {
+                os.path.realpath(k): v
+                for k, v in raw_meta.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+        seen = set()
+        cleaned: List[str] = []
+        if isinstance(raw_recent, list):
+            for p in raw_recent:
+                if not isinstance(p, str):
+                    continue
+                rp = os.path.realpath(p)
+                if rp in seen:
+                    continue
+                if rp.lower().endswith((".mid", ".midi")) and os.path.isfile(rp):
+                    seen.add(rp)
+                    cleaned.append(rp)
+                    if len(cleaned) >= MAX_RECENT_FILES:
+                        break
+        self._recent_files = cleaned
+        self._rebuild_recent_entries()
 
     @staticmethod
     def _choose_initial_sf(choices: List[Tuple[str, str]], key: str) -> str:
@@ -172,6 +212,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._settings["force_piano"] = self._force_piano
         self._settings["preset"] = self._current_preset
         self._settings["folders"] = self._midi_folders
+        self._settings["recent_files"] = self._recent_files[:MAX_RECENT_FILES]
+        self._settings["recent_meta"] = {
+            p: self._recent_meta[p] for p in self._recent_files if p in self._recent_meta
+        }
         self._settings["dsp"] = vars(self._dsp_cfg)
         self._settings["humanizer"] = vars(self._humanize_cfg)
         if self._active_master_fx:
@@ -192,7 +236,47 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._toast_overlay.add_toast(toast)
 
     # ------------------------------------------------------------------ UI Construction
+    def _register_window_actions(self) -> None:
+        action_specs: List[Tuple[str, Callable[[], None]]] = [
+            ("ai-audio", lambda: self._open_ai_transcriber_dialog()),
+            ("pdf-omr", lambda: self._open_pdf_omr_dialog()),
+            ("sheet-pdf", lambda: self._open_sheet_pdf_dialog()),
+            ("export-audio", lambda: self._on_export_clicked(None)),
+            ("assets-manager", lambda: self._open_assets_manager_dialog()),
+            ("add-folder", lambda: self._on_add_folder_clicked(None)),
+            ("load-sf", lambda: self._on_load_custom_sf_clicked(None)),
+            ("load-plugin", lambda: self._on_load_custom_plugin_clicked(None)),
+        ]
+        for name, cb in action_specs:
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda _a, _p, fn=cb: fn())
+            self.add_action(act)
+
+    def _build_studio_tools_menu(self) -> Gio.Menu:
+        menu = Gio.Menu()
+
+        sec_ai = Gio.Menu()
+        sec_ai.append("AI MP3 / Audio → MIDI...", "win.ai-audio")
+        sec_ai.append("AI PDF Sheet → MIDI...", "win.pdf-omr")
+        sec_ai.append("Engrave Sheet Music PDF...", "win.sheet-pdf")
+        menu.append_section("AI & Sheet Music", sec_ai)
+
+        sec_export = Gio.Menu()
+        sec_export.append("Export Studio Audio (WAV / FLAC / MP3)...", "win.export-audio")
+        menu.append_section("Audio Export", sec_export)
+
+        sec_addons = Gio.Menu()
+        sec_addons.append("Get Add-ons (SoundFonts, VST, AI)...", "win.assets-manager")
+        sec_addons.append("Add MIDI Folder...", "win.add-folder")
+        sec_addons.append("Load SoundFont (.sf2 / .sf3)...", "win.load-sf")
+        sec_addons.append("Load VST3 / CLAP Plugin...", "win.load-plugin")
+        menu.append_section("Add-ons & Files", sec_addons)
+
+        return menu
+
     def _build_ui(self) -> None:
+        self._register_window_actions()
+
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
 
@@ -204,7 +288,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         toolbar_view.add_top_bar(header)
 
         self._lib_toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", active=True)
-        self._lib_toggle.set_tooltip_text("Toggle MIDI Library")
+        self._lib_toggle.set_tooltip_text("Toggle Recent History & Folders")
         self._lib_toggle.connect("toggled", lambda b: self._lib_box.set_visible(b.get_active()))
         header.pack_start(self._lib_toggle)
 
@@ -219,10 +303,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         now_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         now_pill.add_css_class("gv-now-pill")
-        self._now_title_lbl = Gtk.Label(label="No MIDI loaded — Open or drop a .mid file")
+        self._now_title_lbl = Gtk.Label(label="No MIDI loaded — Open or drop .mid, .mp3, or .pdf")
         self._now_title_lbl.add_css_class("gv-now-title")
         self._now_title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._now_title_lbl.set_max_width_chars(42)
+        self._now_title_lbl.set_max_width_chars(52)
         self._now_badge_lbl = Gtk.Label(label=self._short_sf_name(self._active_piano_sf))
         self._now_badge_lbl.add_css_class("gv-now-badge")
         now_pill.append(self._now_title_lbl)
@@ -234,35 +318,17 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._insp_toggle.connect("toggled", lambda b: self._inspector_box.set_visible(b.get_active()))
         header.pack_end(self._insp_toggle)
 
-        export_btn = Gtk.Button(label="Export Audio")
-        export_btn.set_tooltip_text("Render 24-bit WAV, FLAC, or 320k MP3 offline")
-        export_btn.connect("clicked", self._on_export_clicked)
-        header.pack_end(export_btn)
-
-        sheet_btn = Gtk.Button(label="Sheet PDF")
-        sheet_btn.set_tooltip_text("Engrave human-playable Sheet Music PDF (+ MusicXML)")
-        sheet_btn.connect("clicked", lambda _b: self._open_sheet_pdf_dialog())
-        header.pack_end(sheet_btn)
-
-        pdf_omr_btn = Gtk.Button(label="PDF → MIDI")
-        pdf_omr_btn.set_tooltip_text("Convert PDF or photo Sheet Music into precision MIDI + MusicXML (HOMR AI)")
-        pdf_omr_btn.connect("clicked", lambda _b: self._open_pdf_omr_dialog())
-        header.pack_end(pdf_omr_btn)
-
-        ai_btn = Gtk.Button(label="AI MP3 → MIDI")
-        ai_btn.add_css_class("suggested-action")
-        ai_btn.set_tooltip_text("Transcribe MP3 / audio to MIDI (Auto GPU / Integrated GPU / CPU)")
-        ai_btn.connect("clicked", lambda _b: self._open_ai_transcriber_dialog())
-        header.pack_end(ai_btn)
+        self._tools_menu_btn = Gtk.MenuButton()
+        self._tools_menu_btn.set_label("Studio Tools")
+        self._tools_menu_btn.add_css_class("suggested-action")
+        self._tools_menu_btn.set_tooltip_text("AI Transcription, PDF Sheet Music, Audio Export & Add-ons")
+        self._tools_menu_btn.set_menu_model(self._build_studio_tools_menu())
+        header.pack_end(self._tools_menu_btn)
 
         open_btn = Gtk.Button(label="Open MIDI")
+        open_btn.set_tooltip_text("Open MIDI file (or drag & drop .mid, .mp3, .pdf)")
         open_btn.connect("clicked", self._on_open_midi_clicked)
         header.pack_end(open_btn)
-
-        addons_btn = Gtk.Button(label="Get Add-ons")
-        addons_btn.set_tooltip_text("Download free SoundFonts, VST3/CLAP Reverb, Sheet PDF Engraver & AI Engine")
-        addons_btn.connect("clicked", lambda _b: self._open_assets_manager_dialog())
-        header.pack_end(addons_btn)
 
         outer_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         toolbar_view.set_content(outer_vbox)
@@ -294,21 +360,47 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
     def _build_library_sidebar(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.add_css_class("gv-sidebar")
-        box.set_size_request(260, -1)
+        box.set_size_request(268, -1)
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        top_row.set_margin_top(10)
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        mode_box.add_css_class("linked")
+        mode_box.add_css_class("gv-sidebar-switcher")
+        mode_box.set_homogeneous(True)
+        mode_box.set_margin_top(10)
+        mode_box.set_margin_start(10)
+        mode_box.set_margin_end(10)
+
+        self._tab_recent_btn = Gtk.ToggleButton(label="Recent", active=True)
+        self._tab_recent_btn.set_tooltip_text("Previously opened, dropped, or transcribed MIDI files")
+        self._tab_folders_btn = Gtk.ToggleButton(label="Folders")
+        self._tab_folders_btn.set_group(self._tab_recent_btn)
+        self._tab_folders_btn.set_tooltip_text("MIDI files scanned from added library folders")
+        self._tab_recent_btn.connect("toggled", self._on_sidebar_mode_toggled)
+        self._tab_folders_btn.connect("toggled", self._on_sidebar_mode_toggled)
+        mode_box.append(self._tab_recent_btn)
+        mode_box.append(self._tab_folders_btn)
+        box.append(mode_box)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        top_row.set_margin_top(2)
         top_row.set_margin_start(10)
         top_row.set_margin_end(10)
-        lbl = Gtk.Label(label="MIDI LIBRARY")
-        lbl.add_css_class("gv-section-label")
-        lbl.set_hexpand(True)
-        lbl.set_halign(Gtk.Align.START)
-        top_row.append(lbl)
+        self._lib_section_lbl = Gtk.Label(label="RECENT HISTORY")
+        self._lib_section_lbl.add_css_class("gv-section-label")
+        self._lib_section_lbl.set_hexpand(True)
+        self._lib_section_lbl.set_halign(Gtk.Align.START)
+        top_row.append(self._lib_section_lbl)
 
         self._lib_count_lbl = Gtk.Label(label="0")
         self._lib_count_lbl.add_css_class("gv-song-meta")
         top_row.append(self._lib_count_lbl)
+
+        self._clear_history_btn = Gtk.Button(icon_name="edit-clear-all-symbolic")
+        self._clear_history_btn.add_css_class("flat")
+        self._clear_history_btn.set_tooltip_text("Clear recent MIDI history")
+        self._clear_history_btn.set_sensitive(False)
+        self._clear_history_btn.connect("clicked", self._on_clear_history_clicked)
+        top_row.append(self._clear_history_btn)
 
         add_folder_btn = Gtk.Button(icon_name="folder-new-symbolic")
         add_folder_btn.add_css_class("flat")
@@ -318,7 +410,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.append(top_row)
 
         self._search_entry = Gtk.SearchEntry()
-        self._search_entry.set_placeholder_text("Search pieces...")
+        self._search_entry.set_placeholder_text("Search history...")
         self._search_entry.set_margin_start(10)
         self._search_entry.set_margin_end(10)
         self._search_entry.connect("search-changed", lambda _e: self._rebuild_library_list())
@@ -333,14 +425,16 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._lib_listbox.add_css_class("gv-library-list")
         self._lib_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
         self._lib_listbox.connect("row-activated", self._on_library_row_activated)
-        placeholder = Gtk.Label(label="No MIDI files yet\nClick Open MIDI or drop files here")
-        placeholder.add_css_class("gv-song-meta")
-        placeholder.set_justify(Gtk.Justification.CENTER)
-        placeholder.set_margin_top(28)
-        placeholder.set_margin_bottom(28)
-        placeholder.set_margin_start(12)
-        placeholder.set_margin_end(12)
-        self._lib_listbox.set_placeholder(placeholder)
+        self._lib_placeholder = Gtk.Label(
+            label="No recent MIDI files yet\nOpen or drop .mid, .mp3, or .pdf"
+        )
+        self._lib_placeholder.add_css_class("gv-song-meta")
+        self._lib_placeholder.set_justify(Gtk.Justification.CENTER)
+        self._lib_placeholder.set_margin_top(28)
+        self._lib_placeholder.set_margin_bottom(28)
+        self._lib_placeholder.set_margin_start(12)
+        self._lib_placeholder.set_margin_end(12)
+        self._lib_listbox.set_placeholder(self._lib_placeholder)
         scroll.set_child(self._lib_listbox)
         return box
 
@@ -922,6 +1016,81 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 dropdown.set_selected(0)
 
     # ------------------------------------------------------------------ Library & Loading
+    def _rebuild_recent_entries(self) -> None:
+        kept: List[str] = []
+        entries: List[LibraryEntry] = []
+        seen = set()
+        for path in self._recent_files:
+            rp = os.path.realpath(path)
+            if rp in seen or not os.path.isfile(rp):
+                continue
+            seen.add(rp)
+            kept.append(rp)
+            entries.append(LibraryEntry(rp, self._recent_meta.get(rp, "")))
+        self._recent_files = kept
+        self._recent_entries = entries
+
+    def _sync_active_library(self) -> None:
+        self._library = self._recent_entries if self._sidebar_mode == "recent" else self._folder_entries
+        if self._current_song_path:
+            self._current_song_idx = next(
+                (i for i, e in enumerate(self._library) if e.filepath == self._current_song_path),
+                -1,
+            )
+        else:
+            self._current_song_idx = -1
+
+    def _on_sidebar_mode_toggled(self, _btn: Gtk.ToggleButton) -> None:
+        mode = "recent" if self._tab_recent_btn.get_active() else "folders"
+        if mode == self._sidebar_mode:
+            return
+        self._sidebar_mode = mode
+        if mode == "recent":
+            self._lib_section_lbl.set_text("RECENT HISTORY")
+            self._search_entry.set_placeholder_text("Search history...")
+            self._lib_placeholder.set_text(
+                "No recent MIDI files yet\nOpen or drop .mid, .mp3, or .pdf"
+            )
+        else:
+            self._lib_section_lbl.set_text("MIDI FOLDERS")
+            self._search_entry.set_placeholder_text("Search folders...")
+            self._lib_placeholder.set_text(
+                "No MIDI folders added yet\nClick + to add a folder"
+            )
+        self._sync_active_library()
+        self._rebuild_library_list()
+
+    def _record_recent_midi(self, filepath: str, duration_str: str = "") -> None:
+        rp = os.path.realpath(filepath)
+        if not rp.lower().endswith((".mid", ".midi")) or not os.path.isfile(rp):
+            return
+        self._recent_files = [p for p in self._recent_files if os.path.realpath(p) != rp]
+        self._recent_files.insert(0, rp)
+        self._recent_files = self._recent_files[:MAX_RECENT_FILES]
+        if duration_str:
+            self._recent_meta[rp] = duration_str
+        self._rebuild_recent_entries()
+        self._sync_active_library()
+        self._save_settings()
+
+    def _remove_recent_midi(self, filepath: str) -> None:
+        rp = os.path.realpath(filepath)
+        self._recent_files = [p for p in self._recent_files if os.path.realpath(p) != rp]
+        self._recent_meta.pop(rp, None)
+        self._rebuild_recent_entries()
+        self._sync_active_library()
+        self._save_settings()
+        self._rebuild_library_list()
+
+    def _on_clear_history_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
+        self._recent_files.clear()
+        self._recent_meta.clear()
+        self._rebuild_recent_entries()
+        self._sync_active_library()
+        self._save_settings()
+        self._rebuild_library_list()
+        self._toast("Cleared recent MIDI history")
+
     def _rescan_library(self) -> None:
         seen = set()
         items: List[LibraryEntry] = []
@@ -933,11 +1102,16 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     full = os.path.realpath(os.path.join(folder, fn))
                     if full not in seen:
                         seen.add(full)
-                        items.append(LibraryEntry(full))
-        self._library = items
+                        items.append(LibraryEntry(full, self._recent_meta.get(full, "")))
+        self._folder_entries = items
+        self._rebuild_recent_entries()
+        self._sync_active_library()
         self._rebuild_library_list()
 
     def _rebuild_library_list(self) -> None:
+        self._clear_history_btn.set_visible(self._sidebar_mode == "recent")
+        self._clear_history_btn.set_sensitive(bool(self._recent_entries))
+
         child = self._lib_listbox.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -953,24 +1127,45 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
             row = Gtk.ListBoxRow()
             row.add_css_class("gv-library-row")
-            if idx == self._current_song_idx:
+            if self._current_song_path and entry.filepath == self._current_song_path:
                 row.add_css_class("active-song")
             row._lib_idx = idx  # type: ignore[attr-defined]
 
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
             rbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            rbox.set_hexpand(True)
             tlbl = Gtk.Label(label=entry.title)
             tlbl.add_css_class("gv-song-title")
             tlbl.set_halign(Gtk.Align.START)
             tlbl.set_ellipsize(Pango.EllipsizeMode.END)
             rbox.append(tlbl)
 
-            sub = entry.duration_str if entry.duration_str else "MIDI Sequence"
+            if entry.duration_str and entry.parent_dir:
+                sub = f"{entry.duration_str} • {entry.parent_dir}"
+            elif entry.duration_str:
+                sub = entry.duration_str
+            elif entry.parent_dir:
+                sub = entry.parent_dir
+            else:
+                sub = "MIDI Sequence"
             mlbl = Gtk.Label(label=sub)
             mlbl.add_css_class("gv-song-meta")
             mlbl.set_halign(Gtk.Align.START)
+            mlbl.set_ellipsize(Pango.EllipsizeMode.END)
             rbox.append(mlbl)
+            hbox.append(rbox)
 
-            row.set_child(rbox)
+            if self._sidebar_mode == "recent":
+                rm_btn = Gtk.Button(icon_name="window-close-symbolic")
+                rm_btn.add_css_class("flat")
+                rm_btn.add_css_class("gv-row-remove-btn")
+                rm_btn.set_valign(Gtk.Align.CENTER)
+                rm_btn.set_tooltip_text("Remove from history")
+                rm_btn.connect("clicked", lambda _b, fp=entry.filepath: self._remove_recent_midi(fp))
+                hbox.append(rm_btn)
+
+            row.set_child(hbox)
             self._lib_listbox.append(row)
 
         self._lib_count_lbl.set_text(str(len(self._filtered_indices)))
@@ -994,19 +1189,21 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             if was_playing:
                 self._engine.play()
 
-    def _load_song_index(self, idx: int, autoplay: bool = True) -> None:
-        if not (0 <= idx < len(self._library)):
-            return
-        entry = self._library[idx]
+    def _load_song_path(self, filepath: str, autoplay: bool = True) -> bool:
+        rp = os.path.realpath(filepath)
         try:
-            parsed = parse_midi(entry.filepath)
+            parsed = parse_midi(rp)
         except Exception as exc:
             self._toast(f"Failed to parse MIDI: {exc}")
-            return
+            return False
 
-        self._current_song_idx = idx
+        dur_str = f"{fmt_time(parsed.duration_sec)} • {int(round(parsed.initial_bpm))} BPM • {len(parsed.tracks)} trk"
+        self._current_song_path = rp
         self._current_midi = parsed
-        entry.duration_str = f"{fmt_time(parsed.duration_sec)} • {int(round(parsed.initial_bpm))} BPM • {len(parsed.tracks)} trk"
+        self._record_recent_midi(rp, dur_str)
+        for fe in self._folder_entries:
+            if fe.filepath == rp:
+                fe.duration_str = dur_str
 
         self._clear_ab_loop(silent=True)
         self._muted_tracks.clear()
@@ -1034,6 +1231,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._rebuild_library_list()
         if autoplay:
             self._engine.play()
+        return True
+
+    def _load_song_index(self, idx: int, autoplay: bool = True) -> None:
+        if not (0 <= idx < len(self._library)):
+            return
+        self._load_song_path(self._library[idx].filepath, autoplay=autoplay)
 
     def _rebuild_tracks_panel(self, parsed: ParsedMidi) -> None:
         child = self._tracks_box.get_first_child()
@@ -1559,7 +1762,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         except GLib.Error:
             pass
 
-    def _on_add_folder_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_add_folder_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
         dlg = Gtk.FileDialog(title="Select MIDI Folder")
         dlg.select_folder(self, None, self._on_add_folder_done)
 
@@ -1572,11 +1775,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     self._midi_folders.append(folder)
                     self._save_settings()
                 self._rescan_library()
+                self._tab_folders_btn.set_active(True)
                 self._toast(f"Added folder: {os.path.basename(folder)}")
         except GLib.Error:
             pass
 
-    def _on_load_custom_sf_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_load_custom_sf_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
         dlg = Gtk.FileDialog(title="Load SoundFont (.sf2 / .sf3)")
         flt = Gtk.FileFilter()
         flt.set_name("SoundFonts (*.sf2, *.sf3)")
@@ -1605,7 +1809,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._piano_sf_dd.set_selected(self._piano_sf_paths.index(path))
         self._switch_piano_soundfont(path)
 
-    def _on_load_custom_plugin_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_load_custom_plugin_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
         dlg = Gtk.FileDialog(title="Load VST3 or CLAP Plugin")
         flt = Gtk.FileFilter()
         flt.set_name("Audio Plugins (*.vst3, *.clap)")
@@ -1651,7 +1855,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             self._fx_dd.set_selected(self._fx_plugins.index(added_fx) + 1)
 
     def open_external_files(self, paths: List[str]) -> None:
-        first_midi_idx = -1
+        midi_paths: List[str] = []
         first_audio = None
         first_sheet = None
         for raw_p in paths:
@@ -1668,15 +1872,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 if first_sheet is None:
                     first_sheet = p
             elif low.endswith((".mid", ".midi")) and os.path.isfile(p):
-                existing = next((i for i, e in enumerate(self._library) if e.filepath == p), -1)
-                if existing < 0:
-                    self._library.insert(0, LibraryEntry(p))
-                    existing = 0
-                if first_midi_idx < 0:
-                    first_midi_idx = existing
-        self._rebuild_library_list()
-        if first_midi_idx >= 0:
-            self._load_song_index(first_midi_idx, autoplay=True)
+                midi_paths.append(p)
+
+        if midi_paths:
+            for extra in reversed(midi_paths[1:]):
+                self._record_recent_midi(extra)
+            first_midi = midi_paths[0]
+            if self._sidebar_mode == "folders" and all(e.filepath != first_midi for e in self._folder_entries):
+                self._tab_recent_btn.set_active(True)
+            self._load_song_path(first_midi, autoplay=True)
         elif first_audio is not None:
             self._open_ai_transcriber_dialog(initial_audio_path=first_audio)
         elif first_sheet is not None:
@@ -1696,7 +1900,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         return False
 
     # ------------------------------------------------------------------ Export Audio
-    def _on_export_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_export_clicked(self, _btn: Optional[Gtk.Button] = None) -> None:
         if not self._current_midi:
             self._toast("Load a MIDI piece first before exporting")
             return

@@ -87,6 +87,25 @@ window.grandvirtuoso-window {
     color: #8b95ad;
 }
 
+.gv-sidebar-switcher button {
+    min-height: 28px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.gv-row-remove-btn {
+    opacity: 0.45;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    border-radius: 6px;
+}
+
+.gv-row-remove-btn:hover {
+    opacity: 1.0;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
 .gv-info-strip {
     background-color: #0e1118;
     border-top: 1px solid rgba(255, 255, 255, 0.06);
