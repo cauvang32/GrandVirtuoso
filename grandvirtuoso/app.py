@@ -2835,15 +2835,21 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         target_items = [
             ("piano", "Grand Piano"),
             ("electric_piano", "Electric Piano"),
+            ("organ", "Organ / Accordion"),
+            ("chromatic_perc", "Bells / Mallets"),
             ("acoustic_guitar", "Acoustic Guitar"),
             ("electric_guitar", "Electric Guitar"),
-            ("bass", "Bass / Synth Bass"),
+            ("bass", "Electric Bass"),
+            ("synth_bass", "Synth Bass"),
+            ("strings", "Strings / Orch."),
+            ("harp", "Harp / Plucked"),
+            ("brass", "Brass / Horns"),
+            ("reeds", "Sax / Reeds"),
+            ("winds", "Flute / Winds"),
             ("synth_lead", "Synth Lead"),
             ("synth_pad", "Synth Pad"),
-            ("strings", "Strings / Orch."),
-            ("brass", "Brass / Horns"),
-            ("winds", "Flute / Winds"),
             ("vocals", "Lead Vocals"),
+            ("choir", "Choir / Backing"),
             ("drums", "Drum Kit"),
         ]
         target_checks: Dict[str, Gtk.CheckButton] = {}
@@ -2867,9 +2873,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         for p_lbl, p_keys in [
             ("Piano", ["piano"]),
-            ("Electronic", ["synth_lead", "synth_pad", "electric_piano", "bass", "drums"]),
-            ("Band", ["piano", "electric_guitar", "bass", "vocals", "drums"]),
-            ("Orchestra", ["piano", "strings", "brass", "winds", "drums"]),
+            ("Electronic", ["synth_lead", "synth_pad", "electric_piano", "synth_bass", "chromatic_perc", "drums"]),
+            ("Band", ["piano", "organ", "acoustic_guitar", "electric_guitar", "bass", "vocals", "drums"]),
+            ("Orchestra", ["piano", "strings", "harp", "brass", "reeds", "winds", "chromatic_perc", "choir", "drums"]),
             ("All", [k for k, _ in target_items]),
         ]:
             pb = Gtk.Button(label=p_lbl)

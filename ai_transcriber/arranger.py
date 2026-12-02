@@ -503,7 +503,7 @@ def arrange_to_instrument(
             include_bass=include_bass,
         )
 
-    if spec.key == "bass":
+    if spec.key in ("bass", "synth_bass"):
         b_notes = build_clean_bass(bass_notes, other_notes, pitch_min=spec.pitch_min, pitch_max=spec.pitch_max)
         return StemTranscription(
             name=spec.short_label,
@@ -515,7 +515,7 @@ def arrange_to_instrument(
             is_drum=False,
         )
 
-    if spec.key in ("synth_lead", "winds", "vocals", "brass"):
+    if spec.key in ("synth_lead", "winds", "reeds", "vocals", "brass"):
         lo = max(spec.pitch_min, 52 if spec.key != "vocals" else 45)
         hi = min(spec.pitch_max, 92)
         lead = build_seamless_lead(vocal_notes, other_notes, pitch_min=lo, pitch_max=hi)
@@ -549,13 +549,17 @@ def arrange_to_instrument(
             is_drum=False,
         )
 
-    # Chordal / polyphonic non-piano targets (Electric Piano, Guitars, Strings, Synth Pad)
+    # Chordal / polyphonic non-piano targets (EP, Organ, Bells, Guitars, Strings, Harp, Pads, Choir)
     voice_cfg = {
         "electric_piano": (6, 3, 14),
+        "organ": (5, 3, 14),
+        "chromatic_perc": (4, 2, 16),
         "acoustic_guitar": (5, 3, 16),
         "electric_guitar": (5, 3, 16),
+        "harp": (5, 3, 16),
         "strings": (4, 2, 16),
         "synth_pad": (4, 2, 16),
+        "choir": (3, 2, 14),
     }
     max_v, max_acc, rh_sp = voice_cfg.get(spec.key, (5, 3, 14))
     return _arrange_polyphonic(

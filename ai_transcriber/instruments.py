@@ -30,7 +30,7 @@ TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
         label="Acoustic Grand Piano",
         short_label="Grand Piano",
         gm_program=0,
-        program_range=(0, 1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        program_range=(0, 1, 3, 6, 7),
         primary_stem="piano",
         pitch_min=21,
         pitch_max=108,
@@ -46,8 +46,28 @@ TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
         pitch_max=103,
     ),
     TargetInstrumentSpec(
+        key="organ",
+        label="Organ / Accordion / Harmonica",
+        short_label="Organ / Accordion",
+        gm_program=16,
+        program_range=tuple(range(16, 24)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=96,
+    ),
+    TargetInstrumentSpec(
+        key="chromatic_perc",
+        label="Bells / Mallets / Vibraphone",
+        short_label="Bells / Mallets",
+        gm_program=11,
+        program_range=tuple(range(8, 16)),
+        primary_stem="other",
+        pitch_min=48,
+        pitch_max=108,
+    ),
+    TargetInstrumentSpec(
         key="acoustic_guitar",
-        label="Acoustic Guitar",
+        label="Acoustic / Clean Guitar",
         short_label="Acoustic Guitar",
         gm_program=24,
         program_range=(24, 25, 26, 27),
@@ -57,7 +77,7 @@ TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
     ),
     TargetInstrumentSpec(
         key="electric_guitar",
-        label="Electric Guitar (Clean / Distortion)",
+        label="Electric / Distortion Guitar",
         short_label="Electric Guitar",
         gm_program=30,
         program_range=(28, 29, 30, 31),
@@ -67,13 +87,73 @@ TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
     ),
     TargetInstrumentSpec(
         key="bass",
-        label="Bass (Electric / Synth Bass)",
-        short_label="Bass",
+        label="Acoustic / Electric Bass",
+        short_label="Electric Bass",
         gm_program=33,
-        program_range=tuple(range(32, 40)),
+        program_range=(32, 33, 34, 35, 36, 37),
         primary_stem="bass",
         pitch_min=24,
         pitch_max=64,
+    ),
+    TargetInstrumentSpec(
+        key="synth_bass",
+        label="Synth Bass",
+        short_label="Synth Bass",
+        gm_program=38,
+        program_range=(38, 39),
+        primary_stem="bass",
+        pitch_min=24,
+        pitch_max=64,
+    ),
+    TargetInstrumentSpec(
+        key="strings",
+        label="Strings & Orchestra",
+        short_label="Strings",
+        gm_program=48,
+        program_range=(40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=100,
+    ),
+    TargetInstrumentSpec(
+        key="harp",
+        label="Harp & Plucked Strings",
+        short_label="Harp / Plucked",
+        gm_program=46,
+        program_range=(46,) + tuple(range(104, 112)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=100,
+    ),
+    TargetInstrumentSpec(
+        key="brass",
+        label="Brass & Horns",
+        short_label="Brass",
+        gm_program=61,
+        program_range=tuple(range(56, 64)),
+        primary_stem="other",
+        pitch_min=36,
+        pitch_max=92,
+    ),
+    TargetInstrumentSpec(
+        key="reeds",
+        label="Saxophone & Reeds",
+        short_label="Sax & Reeds",
+        gm_program=65,
+        program_range=tuple(range(64, 72)),
+        primary_stem="other",
+        pitch_min=44,
+        pitch_max=92,
+    ),
+    TargetInstrumentSpec(
+        key="winds",
+        label="Flute & Woodwinds",
+        short_label="Woodwinds",
+        gm_program=73,
+        program_range=tuple(range(72, 80)),
+        primary_stem="other",
+        pitch_min=48,
+        pitch_max=102,
     ),
     TargetInstrumentSpec(
         key="synth_lead",
@@ -90,50 +170,30 @@ TARGET_INSTRUMENTS: List[TargetInstrumentSpec] = [
         label="Synth Pad / Atmosphere",
         short_label="Synth Pad",
         gm_program=89,
-        program_range=tuple(range(88, 96)) + tuple(range(16, 24)),
+        program_range=tuple(range(88, 96)),
         primary_stem="other",
         pitch_min=36,
         pitch_max=96,
-    ),
-    TargetInstrumentSpec(
-        key="strings",
-        label="Strings & Orchestra",
-        short_label="Strings",
-        gm_program=48,
-        program_range=tuple(range(40, 52)),
-        primary_stem="other",
-        pitch_min=36,
-        pitch_max=100,
-    ),
-    TargetInstrumentSpec(
-        key="brass",
-        label="Brass & Horns",
-        short_label="Brass",
-        gm_program=61,
-        program_range=tuple(range(56, 64)),
-        primary_stem="other",
-        pitch_min=36,
-        pitch_max=92,
-    ),
-    TargetInstrumentSpec(
-        key="winds",
-        label="Flute & Woodwinds",
-        short_label="Woodwinds",
-        gm_program=73,
-        program_range=tuple(range(64, 80)),
-        primary_stem="other",
-        pitch_min=48,
-        pitch_max=102,
     ),
     TargetInstrumentSpec(
         key="vocals",
         label="Lead Vocals / Melody",
         short_label="Lead Vocals",
         gm_program=53,
-        program_range=(52, 53, 54, 55, 100, 101),
+        program_range=(53, 55, 100),
         primary_stem="vocals",
         pitch_min=43,
         pitch_max=91,
+    ),
+    TargetInstrumentSpec(
+        key="choir",
+        label="Choir & Backing Vocals",
+        short_label="Choir / Backing",
+        gm_program=52,
+        program_range=(52, 54, 101),
+        primary_stem="vocals",
+        pitch_min=43,
+        pitch_max=88,
     ),
     TargetInstrumentSpec(
         key="drums",
@@ -152,9 +212,9 @@ TARGET_BY_KEY: Dict[str, TargetInstrumentSpec] = {s.key: s for s in TARGET_INSTR
 
 INSTRUMENT_PRESETS: Dict[str, List[str]] = {
     "piano": ["piano"],
-    "electronic": ["synth_lead", "synth_pad", "electric_piano", "bass", "drums"],
-    "band": ["piano", "electric_guitar", "bass", "vocals", "drums"],
-    "orchestra": ["piano", "strings", "brass", "winds", "drums"],
+    "electronic": ["synth_lead", "synth_pad", "electric_piano", "synth_bass", "chromatic_perc", "drums"],
+    "band": ["piano", "organ", "acoustic_guitar", "electric_guitar", "bass", "vocals", "drums"],
+    "orchestra": ["piano", "strings", "harp", "brass", "reeds", "winds", "chromatic_perc", "choir", "drums"],
     "all": [s.key for s in TARGET_INSTRUMENTS],
 }
 
@@ -330,16 +390,22 @@ def _merge_notes_dedup(base: List[NoteEvent], extra: List[NoteEvent], tol_sec: f
 
 
 _SCATTER_AFFINITY: Dict[str, Tuple[str, ...]] = {
-    "piano": ("piano", "electric_piano", "synth_pad", "strings"),
-    "electric_piano": ("piano", "electric_piano", "synth_pad", "strings"),
-    "acoustic_guitar": ("electric_guitar", "acoustic_guitar", "piano", "synth_lead"),
+    "piano": ("piano", "electric_piano", "organ", "harp", "synth_pad", "strings"),
+    "electric_piano": ("piano", "electric_piano", "organ", "synth_pad", "strings"),
+    "organ": ("organ", "synth_pad", "strings", "electric_piano", "piano"),
+    "chromatic_perc": ("chromatic_perc", "piano", "electric_piano", "harp", "synth_lead"),
+    "acoustic_guitar": ("electric_guitar", "acoustic_guitar", "harp", "piano", "synth_lead"),
     "electric_guitar": ("electric_guitar", "acoustic_guitar", "piano", "synth_lead"),
-    "synth_pad": ("strings", "synth_pad", "piano", "electric_piano"),
-    "strings": ("strings", "synth_pad", "piano", "electric_piano"),
-    "brass": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
-    "winds": ("synth_lead", "strings", "winds", "electric_guitar", "piano"),
-    "synth_lead": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
-    "vocals": ("synth_lead", "strings", "brass", "electric_guitar", "piano"),
+    "synth_bass": ("bass", "synth_bass", "piano"),
+    "harp": ("harp", "acoustic_guitar", "piano", "strings"),
+    "synth_pad": ("strings", "synth_pad", "organ", "piano", "electric_piano"),
+    "strings": ("strings", "synth_pad", "choir", "piano", "electric_piano"),
+    "brass": ("brass", "synth_lead", "strings", "electric_guitar", "piano"),
+    "reeds": ("reeds", "winds", "synth_lead", "strings", "brass", "piano"),
+    "winds": ("winds", "reeds", "synth_lead", "strings", "piano"),
+    "synth_lead": ("synth_lead", "reeds", "winds", "strings", "brass", "electric_guitar", "piano"),
+    "vocals": ("vocals", "choir", "reeds", "synth_lead", "strings", "piano"),
+    "choir": ("choir", "vocals", "strings", "synth_pad", "piano"),
 }
 
 
@@ -351,9 +417,9 @@ def _find_best_parent_stem(
     if not candidates:
         return None
     src_key = program_to_instrument_key(src.program, False)
-    if src_key == "bass":
+    if src_key in ("bass", "synth_bass"):
         for c in candidates:
-            if program_to_instrument_key(c.program, False) == "bass":
+            if program_to_instrument_key(c.program, False) in ("bass", "synth_bass"):
                 return c
         return max(candidates, key=lambda s: len(s.notes))
 
@@ -367,16 +433,16 @@ def _find_best_parent_stem(
         if group:
             return max(group, key=lambda s: len(s.notes))
 
-    non_bass = [c for c in candidates if program_to_instrument_key(c.program, False) != "bass"]
+    non_bass = [c for c in candidates if program_to_instrument_key(c.program, False) not in ("bass", "synth_bass")]
     pool = non_bass if non_bass else candidates
     return max(pool, key=lambda s: len(s.notes))
 
 
 def consolidate_scattered_tracks(
     stems: List[StemTranscription],
-    max_melodic_tracks: int = 8,
+    max_melodic_tracks: int = 14,
 ) -> List[StemTranscription]:
-    """Polish harsh GM timbres and consolidate tiny scattered tracks into cohesive parent stems."""
+    """Polish harsh GM timbres and consolidate tiny scattered fragments without dropping genuine instruments."""
     if not stems:
         return []
 
@@ -435,7 +501,7 @@ def consolidate_scattered_tracks(
             tgt.pedals.extend(st.pedals)
     mel_stems = list(by_prog.values())
 
-    # Pass 2: intra-family scatter merge
+    # Pass 2: intra-family merge for tiny duplicate sub-programs in the same family
     total_mel = sum(len(s.notes) for s in mel_stems)
     if total_mel > 0:
         fam_groups: Dict[str, List[StemTranscription]] = {}
@@ -451,7 +517,7 @@ def consolidate_scattered_tracks(
             group.sort(key=lambda s: len(s.notes), reverse=True)
             primary = group[0]
             for sec in group[1:]:
-                if len(sec.notes) < 60 or (len(sec.notes) / float(total_mel)) < 0.10:
+                if len(sec.notes) < 25 or (len(sec.notes) / float(total_mel)) < 0.04:
                     primary.notes = _merge_notes_dedup(primary.notes, sec.notes)
                     primary.pedals.extend(sec.pedals)
                 else:
@@ -459,11 +525,11 @@ def consolidate_scattered_tracks(
             kept_pass2.append(primary)
         mel_stems = kept_pass2
 
-    # Pass 3: cross-family micro-scatter consolidation (protect primary bass & piano)
+    # Pass 3: fold only genuine micro-glitches (< 12 notes & < 1.0%) into parent stem — never delete notes!
     total_mel = sum(len(s.notes) for s in mel_stems)
     if total_mel > 0 and len(mel_stems) > 1:
         largest_bass = max(
-            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "bass"),
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) in ("bass", "synth_bass")),
             key=lambda s: len(s.notes),
             default=None,
         )
@@ -478,16 +544,13 @@ def consolidate_scattered_tracks(
         for st in mel_stems:
             is_protected = (st is largest_bass) or (st is largest_piano)
             frac = len(st.notes) / float(total_mel)
-            if not is_protected and len(st.notes) < 55 and frac < 0.045:
+            if not is_protected and len(st.notes) < 12 and frac < 0.010:
                 scatters.append(st)
             else:
                 majors.append(st)
 
         if majors:
             for sc in scatters:
-                frac = len(sc.notes) / float(total_mel)
-                if len(sc.notes) < 18 and frac < 0.015:
-                    continue
                 parent = _find_best_parent_stem(sc, majors)
                 if parent is not None:
                     parent.notes = _merge_notes_dedup(parent.notes, sc.notes)
@@ -499,7 +562,7 @@ def consolidate_scattered_tracks(
     while len(mel_stems) > cap:
         protected = set()
         b_top = max(
-            (s for s in mel_stems if program_to_instrument_key(s.program, False) == "bass"),
+            (s for s in mel_stems if program_to_instrument_key(s.program, False) in ("bass", "synth_bass")),
             key=lambda s: len(s.notes),
             default=None,
         )
