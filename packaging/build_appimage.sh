@@ -36,6 +36,7 @@ cp "$ROOT/README.md" "$APP_SHARE/"
 cp -a "$ROOT/grandvirtuoso" "$APP_SHARE/"
 cp -a "$ROOT/ai_transcriber" "$APP_SHARE/"
 cp -a "$ROOT/sheet_engraver" "$APP_SHARE/"
+cp -a "$ROOT/pdf_omr" "$APP_SHARE/"
 cp -a "$ROOT/assets/." "$APP_SHARE/assets/"
 cp "$ROOT/engine/libgrandvirtuoso_engine.so" "$APP_SHARE/engine/"
 find "$APP_SHARE" -type d -name "__pycache__" -prune -exec rm -rf {} +

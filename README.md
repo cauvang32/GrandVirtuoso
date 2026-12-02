@@ -106,13 +106,30 @@ Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmp
 - **Neural Beat, Downbeat & Meter Fidelity**: **CPJKU Beat This!** beat alignment preserving explicit MIDI time signatures (`4/4`, `3/4`, `2/4`) and key signatures.
 - **Playability Profiles**: **Standard**, **Easy / Sight-Reading**, and **Virtuoso**, plus **1/16 Duration Smoothing**, **`strip_trailing_silence()`**, chord symbols, fingerings, dynamics, pedals, and **MusicXML** export via **LilyPond 2.24.4**.
 
+### AI PDF / Image Sheet Music → MIDI (`pdf_omr/`)
+- **Two-Stage Neural OMR (`HOMR 0.7.1`)**: High-DPI `pypdfium2` page rendering + UNet SegNet staff/symbol segmentation + Polyphonic Transformer over ONNX Runtime GPU/CPU.
+- **Bar-Locked Precision Converter**: Aligns every measure across staves at exact canonical barlines (preventing cross-staff drift), resolves cross-barline ties into sustained notes, maps printed dynamics (`pp..ff`) & articulations (`staccato`, `tenuto`, `accent`), and exports both Format-1 MIDI and editable `.musicxml`.
+
+### Recommended SoundFont, GM Bank & VST Combinations (`STUDIO RIG PRESET`)
+Choose a preset directly from **VST & Banks → Studio Rig Preset**, or configure manually by use case:
+
+| Scenario | Concert Piano SoundFont | Orchestra / GM Bank | Force Solo Piano | VST3 / CLAP Override | Master FX Reverb |
+|---|---|---|---|---|---|
+| **Classical / Expressive Solo Piano** | `Salamander Grand Piano (Yamaha C5 1.2GB)` | Any | **ON** | `Off` | `Dragonfly Hall Reverb [CLAP]` |
+| **Warm Ballad / Emotional / Anime Piano** | `Baldwin Monarch Grand` (or `YDP Concert Grand`) | Any | **ON** | `Off` | `Dragonfly Room Reverb [CLAP]` |
+| **Anime OST / Orchestra / Game BGM** | `Salamander Grand` or `Baldwin Monarch` | `MuseScore General HQ` (or `Sonatina Orchestra`) | **OFF** | `Off` | `Dragonfly Hall Reverb [CLAP]` |
+| **Pop / Rock / Electronic Full Song** | `Baldwin Monarch` or `YDP Concert Grand` | `GeneralUser GS v2.0` (or `FluidR3 GM`) | **OFF** | `Off` | `Dragonfly Plate Reverb [CLAP]` |
+| **EDM / Synthwave Experimentation** | Any | Any | **OFF** | `Surge XT [CLAP]` (or per-track) | `Dragonfly Hall Reverb [CLAP]` |
+| **Low RAM / Quick Preview** | `YDP Concert Grand` (or `MuseScore SF3`) | `MuseScore General (SF3)` | **OFF** | `Off` | `Built-in Hadamard FDN Hall` |
+
 ---
 
 ## 4. Using GrandVirtuoso Studio (GUI & CLI)
 
 ### GUI Workflow
-- **Play MIDI:** Drag & drop any `.mid` / `.midi` file onto the window (or click **`Open MIDI`** / **`Add Folder`**). Switch SoundFonts, VST3/CLAP overrides, Reverb presets, Humanizer, or individual Track Mixer mute/solo/instrument plugins in the right panel.
+- **Play MIDI:** Drag & drop any `.mid` / `.midi` file onto the window (or click **`Open MIDI`** / **`Add Folder`**). Pick a **Studio Rig Preset** in the **VST & Banks** tab, or customize SoundFonts, VST3/CLAP overrides, Reverb presets, Humanizer, and Track Mixer controls.
 - **Convert MP3/Audio → MIDI:** Click **`AI MP3 → MIDI`** (or drop an `.mp3`/`.wav`/`.flac`/`.ogg`/`.m4a` onto the window), choose Solo Piano / Target Instruments / Dual-AI Ensemble / Full-Song Multi-Instrument, and click Start.
+- **Convert PDF Sheet → MIDI:** Click **`PDF → MIDI`** (or drop a `.pdf` sheet music file onto the window), select pages/BPM/scan enhancement, and convert directly into MIDI + editable `.musicxml`.
 - **Export Sheet PDF:** Click **`Sheet PDF`** to render readable piano or full-score sheet music (plus optional `.musicxml`).
 - **Render Studio Audio:** Click **`Export Audio`** to render 24-bit WAV, lossless FLAC, or 320 kbps MP3.
 
@@ -124,13 +141,17 @@ Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmp
 - `L`: Toggle Loop
 - `Escape`: Stop / All Notes Off
 
-### Command-Line Tools (when running from source or inside `ai_venv`)
+### Command-Line Tools (when running from source or inside `ai_venv` / `omr_venv`)
 ```bash
 # Transcribe solo piano, chosen instrument(s), or full electronic/orchestral mix (Auto GPU / iGPU / CPU)
 grandvirtuoso-ai song.mp3 song.mid --mode solo --device auto
 grandvirtuoso-ai song.mp3 piano.mid --mode target --instruments piano --arrange --device auto
 grandvirtuoso-ai electronic_song.mp3 synth_bass_drums.mid --mode target --instruments synth_lead,bass,drums --device auto
 grandvirtuoso-ai electronic_song.mp3 full_multi.mid --mode multi --device auto
+
+# Convert PDF or photo sheet music to bar-locked MIDI + editable MusicXML
+grandvirtuoso-omr sheet.pdf sheet_OMR.mid --musicxml --device auto
+grandvirtuoso-omr phone_photo.jpg sheet_OMR.mid --enhance-scan --bpm 120 --musicxml
 
 # Engrave playable sheet music PDF (+ editable .musicxml)
 grandvirtuoso-sheet song.mid song_Sheet.pdf --difficulty standard --musicxml

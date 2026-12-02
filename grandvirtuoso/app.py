@@ -23,6 +23,7 @@ from .asset_manager import (  # noqa: E402
     install_recommended_pack,
     is_asset_installed,
     resolve_ai_python,
+    resolve_omr_python,
 )
 from .engine_bridge import (  # noqa: E402
     ACOUSTIC_PRESETS,
@@ -42,12 +43,18 @@ from .piano_visualizer import PianoVisualizer, StereoVuMeter  # noqa: E402
 
 STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.css")
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
+SHEET_IMG_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
 SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
+OMR_WORKER = os.path.join(PROJECT_ROOT, "pdf_omr", "convert_pdf.py")
 
 
 def _get_ai_python() -> str:
     return resolve_ai_python() or sys.executable
+
+
+def _get_omr_python() -> str:
+    return resolve_omr_python() or sys.executable
 
 
 def fmt_time(sec: float) -> str:
@@ -237,6 +244,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         sheet_btn.connect("clicked", lambda _b: self._open_sheet_pdf_dialog())
         header.pack_end(sheet_btn)
 
+        pdf_omr_btn = Gtk.Button(label="PDF → MIDI")
+        pdf_omr_btn.set_tooltip_text("Convert PDF or photo Sheet Music into precision MIDI + MusicXML (HOMR AI)")
+        pdf_omr_btn.connect("clicked", lambda _b: self._open_pdf_omr_dialog())
+        header.pack_end(pdf_omr_btn)
+
         ai_btn = Gtk.Button(label="AI MP3 → MIDI")
         ai_btn.add_css_class("suggested-action")
         ai_btn.set_tooltip_text("Transcribe MP3 / audio to MIDI (Auto GPU / Integrated GPU / CPU)")
@@ -402,6 +414,27 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         vbox.set_margin_start(12)
         vbox.set_margin_end(12)
         scroll.set_child(vbox)
+
+        # 0. 1-Click Studio Rig Preset
+        rig_hdr = Gtk.Label(label="STUDIO RIG PRESET (RECOMMENDED COMBOS)")
+        rig_hdr.add_css_class("gv-section-label")
+        rig_hdr.set_halign(Gtk.Align.START)
+        vbox.append(rig_hdr)
+
+        self._rig_preset_names = [
+            "Custom / Manual",
+            "Solo Concert Piano (Salamander / Baldwin + Hall)",
+            "Warm Intimate / Ballad Piano (Baldwin / YDP + Room)",
+            "Full Orchestra & Anime OST (Piano + MuseScore HQ)",
+            "Pop / Rock / Electronic Band (Piano + GeneralUser GS)",
+            "Electronic Synth Showcase (Surge XT VST/CLAP)",
+            "Lightweight / Fast Laptop (YDP + MuseScore SF3)",
+        ]
+        self._rig_dd = Gtk.DropDown.new_from_strings(self._rig_preset_names)
+        self._rig_dd.connect("notify::selected", self._on_rig_preset_selected)
+        vbox.append(self._rig_dd)
+
+        vbox.append(Gtk.Separator())
 
         # 1. Concert Piano SoundFont
         hdr1 = Gtk.Label(label="CONCERT PIANO SOUNDFONT")
@@ -1185,7 +1218,164 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         else:
             self._toast("Failed to load SoundFont")
 
+    def _on_rig_preset_selected(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._updating_ui:
+            return
+        idx = int(dropdown.get_selected())
+        if idx > 0:
+            self._apply_studio_rig_preset(idx)
+
+    @staticmethod
+    def _find_best_sf_idx(paths: List[str], keywords: Tuple[str, ...]) -> Optional[int]:
+        for kw in keywords:
+            for i, p in enumerate(paths):
+                if kw in os.path.basename(p).lower():
+                    return i
+        return 0 if paths else None
+
+    @staticmethod
+    def _find_best_plugin_idx(plugins: List[PluginEntry], keywords: Tuple[str, ...]) -> Optional[int]:
+        for kw in keywords:
+            for i, ent in enumerate(plugins):
+                hay = f"{ent.name} {ent.display_name}".lower()
+                if kw in hay:
+                    return i
+        return None
+
+    def _apply_studio_rig_preset(self, preset_idx: int) -> None:
+        specs = {
+            1: dict(
+                piano_kws=("salamander", "balwin", "baldwin", "ydp", "musescore"),
+                gm_kws=("musescore_general_hq", "generaluser", "musescore"),
+                force_piano=True,
+                inst_kws=None,
+                fx_kws=("dragonfly hall", "hall"),
+                acoustic="Concert Hall (Carnegie)",
+                humanize=True,
+            ),
+            2: dict(
+                piano_kws=("balwin", "baldwin", "ydp", "salamander"),
+                gm_kws=("generaluser", "musescore_general_hq", "musescore"),
+                force_piano=True,
+                inst_kws=None,
+                fx_kws=("dragonfly room", "early reflections", "room"),
+                acoustic="Recital Room",
+                humanize=True,
+            ),
+            3: dict(
+                piano_kws=("salamander", "balwin", "baldwin", "ydp"),
+                gm_kws=("musescore_general_hq", "sonatina", "generaluser", "fluidr3", "musescore"),
+                force_piano=False,
+                inst_kws=None,
+                fx_kws=("dragonfly hall", "hall"),
+                acoustic="Concert Hall (Carnegie)",
+                humanize=False,
+            ),
+            4: dict(
+                piano_kws=("balwin", "baldwin", "ydp", "salamander"),
+                gm_kws=("generaluser", "fluidr3", "musescore_general_hq", "musescore"),
+                force_piano=False,
+                inst_kws=None,
+                fx_kws=("dragonfly plate", "dragonfly room", "plate"),
+                acoustic="Intimate Studio",
+                humanize=False,
+            ),
+            5: dict(
+                piano_kws=("ydp", "balwin", "baldwin"),
+                gm_kws=("generaluser", "musescore"),
+                force_piano=False,
+                inst_kws=("surge xt [clap]", "surge xt"),
+                fx_kws=("dragonfly hall", "hall"),
+                acoustic="Concert Hall (Carnegie)",
+                humanize=False,
+            ),
+            6: dict(
+                piano_kws=("ydp", "musescore_general.sf3", "generaluser"),
+                gm_kws=("musescore_general.sf3", "generaluser", "musescore"),
+                force_piano=False,
+                inst_kws=None,
+                fx_kws=(),
+                acoustic="Recital Room",
+                humanize=False,
+            ),
+        }
+        cfg = specs.get(preset_idx)
+        if not cfg:
+            return
+
+        p_idx = self._find_best_sf_idx(self._piano_sf_paths, cfg["piano_kws"])
+        g_idx = self._find_best_sf_idx(self._gm_sf_paths, cfg["gm_kws"])
+        inst_idx = self._find_best_plugin_idx(self._inst_plugins, cfg["inst_kws"]) if cfg["inst_kws"] else None
+        fx_idx = self._find_best_plugin_idx(self._fx_plugins, cfg["fx_kws"]) if cfg["fx_kws"] else None
+
+        self._updating_ui = True
+        try:
+            self._rig_dd.set_selected(preset_idx)
+            if p_idx is not None:
+                p_path = self._piano_sf_paths[p_idx]
+                if self._engine.set_piano_soundfont(p_path):
+                    self._active_piano_sf = p_path
+                    self._piano_sf_dd.set_selected(p_idx)
+            if g_idx is not None:
+                g_path = self._gm_sf_paths[g_idx]
+                if self._engine.set_gm_soundfont(g_path):
+                    self._active_gm_sf = g_path
+                    self._gm_sf_dd.set_selected(g_idx)
+
+            self._force_piano = bool(cfg["force_piano"])
+            self._force_switch.set_active(self._force_piano)
+            self._engine.set_force_piano(self._force_piano)
+
+            if inst_idx is not None:
+                ent_i = self._inst_plugins[inst_idx]
+                if self._engine.set_track_plugin(-1, ent_i.path, ent_i.plugin_index):
+                    self._active_global_inst = (ent_i.path, ent_i.plugin_index)
+                    self._inst_dd.set_selected(inst_idx + 1)
+                    self._now_badge_lbl.set_text(ent_i.name[:18])
+            else:
+                self._engine.set_track_plugin(-1, "", 0)
+                self._active_global_inst = None
+                self._inst_dd.set_selected(0)
+                self._now_badge_lbl.set_text(self._short_sf_name(self._active_piano_sf))
+
+            if fx_idx is not None:
+                ent_fx = self._fx_plugins[fx_idx]
+                if self._engine.set_master_fx(ent_fx.path, ent_fx.plugin_index):
+                    self._active_master_fx = (ent_fx.path, ent_fx.plugin_index)
+                    self._tune_dragonfly_defaults(ent_fx)
+                    self._fx_dd.set_selected(fx_idx + 1)
+                    self._rebuild_fx_params_ui()
+            else:
+                self._engine.set_master_fx("", 0)
+                self._active_master_fx = None
+                self._fx_dd.set_selected(0)
+                self._rebuild_fx_params_ui()
+
+            ac_name = cfg["acoustic"]
+            if ac_name in self._preset_names:
+                self._current_preset = ac_name
+                keep_vol = self._dsp_cfg.volume
+                self._dsp_cfg = DspConfig(**vars(ACOUSTIC_PRESETS[ac_name]))
+                self._dsp_cfg.volume = keep_vol
+                self._engine.set_dsp_config(self._dsp_cfg)
+                self._preset_dropdown.set_selected(self._preset_names.index(ac_name))
+
+            self._humanize_cfg.enabled = bool(cfg["humanize"])
+            self._hum_switch.set_active(self._humanize_cfg.enabled)
+            self._human_pill.set_visible(self._humanize_cfg.enabled)
+        finally:
+            self._updating_ui = False
+
+        self._apply_dsp_to_sliders()
+        if self._current_midi:
+            self._reload_events_with_humanizer(preserve_pos=True)
+            self._rebuild_tracks_panel(self._current_midi)
+        self._save_settings()
+        self._toast(f"Studio Rig applied: {self._rig_preset_names[preset_idx]}", timeout=4)
+
     def _on_force_piano_toggled(self, sw: Gtk.Switch, _pspec) -> None:
+        if self._updating_ui:
+            return
         self._force_piano = sw.get_active()
         self._engine.set_force_piano(self._force_piano)
         if self._current_midi:
@@ -1463,6 +1653,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
     def open_external_files(self, paths: List[str]) -> None:
         first_midi_idx = -1
         first_audio = None
+        first_sheet = None
         for raw_p in paths:
             p = os.path.realpath(raw_p)
             low = p.lower()
@@ -1473,6 +1664,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             elif low.endswith(AUDIO_EXTS) and os.path.isfile(p):
                 if first_audio is None:
                     first_audio = p
+            elif low.endswith(".pdf") and os.path.isfile(p):
+                if first_sheet is None:
+                    first_sheet = p
             elif low.endswith((".mid", ".midi")) and os.path.isfile(p):
                 existing = next((i for i, e in enumerate(self._library) if e.filepath == p), -1)
                 if existing < 0:
@@ -1485,6 +1679,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             self._load_song_index(first_midi_idx, autoplay=True)
         elif first_audio is not None:
             self._open_ai_transcriber_dialog(initial_audio_path=first_audio)
+        elif first_sheet is not None:
+            self._open_pdf_omr_dialog(initial_pdf_path=first_sheet)
 
     def _setup_dnd(self) -> None:
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
@@ -1866,6 +2062,315 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         win.set_content(tv)
         win.present()
         return win
+
+    def _open_pdf_omr_dialog(self, initial_pdf_path: Optional[str] = None) -> Optional[Adw.Dialog]:
+        if not os.path.isfile(OMR_WORKER):
+            self._toast("PDF Sheet-to-MIDI worker script missing")
+            return None
+        omr_py = resolve_omr_python()
+        if not omr_py:
+            dlg_missing = Adw.AlertDialog(
+                heading="AI PDF Sheet-to-MIDI Engine Not Installed Yet",
+                body="Click 'Open Setup Manager' and install 'AI PDF Sheet-to-MIDI Engine (HOMR Neural OMR)' (~450 MB, auto-detects NVIDIA GPU or CPU).",
+            )
+            dlg_missing.add_response("cancel", "Cancel")
+            dlg_missing.add_response("install", "Open Setup Manager")
+            dlg_missing.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            dlg_missing.connect(
+                "response",
+                lambda _d, resp: self._open_assets_manager_dialog() if resp == "install" else None,
+            )
+            dlg_missing.present(self)
+            return None
+
+        dlg = Adw.Dialog(title="AI PDF Sheet Music → MIDI Studio")
+        dlg.set_content_width(520)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr = Gtk.Label(label="Neural OMR (HOMR + Bar-Locked Precision MIDI)")
+        hdr.add_css_class("gv-song-title")
+        hdr.set_hexpand(True)
+        hdr.set_halign(Gtk.Align.START)
+        gpu_badge = Gtk.Label(label="Checking OMR...")
+        gpu_badge.add_css_class("gv-now-badge")
+        hdr_row.append(hdr)
+        hdr_row.append(gpu_badge)
+        box.append(hdr_row)
+
+        def fetch_omr_hw() -> None:
+            txt = "CPU (ONNX)"
+            try:
+                out = subprocess.check_output([_get_omr_python(), OMR_WORKER, "--omr-info"], text=True, timeout=8)
+                info = json.loads(out.strip())
+                if info.get("display_label"):
+                    txt = str(info["display_label"])
+            except Exception:
+                pass
+            GLib.idle_add(gpu_badge.set_text, txt)
+
+        threading.Thread(target=fetch_omr_hw, daemon=True).start()
+
+        state: Dict[str, Optional[str]] = {
+            "sheet": initial_pdf_path,
+            "output": (os.path.splitext(initial_pdf_path)[0] + "_OMR.mid") if initial_pdf_path else None,
+        }
+        proc_holder: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
+
+        in_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        in_lbl = Gtk.Label(
+            label=os.path.basename(initial_pdf_path) if initial_pdf_path else "No PDF or sheet image selected"
+        )
+        in_lbl.add_css_class("gv-stat-pill")
+        in_lbl.set_hexpand(True)
+        in_lbl.set_halign(Gtk.Align.FILL)
+        in_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        choose_in_btn = Gtk.Button(label="Choose PDF/Image...")
+        in_row.append(in_lbl)
+        in_row.append(choose_in_btn)
+        box.append(in_row)
+
+        out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        out_lbl = Gtk.Label(
+            label=os.path.basename(state["output"]) if state["output"] else "Output MIDI: Auto (_OMR.mid)"
+        )
+        out_lbl.add_css_class("gv-stat-pill")
+        out_lbl.set_hexpand(True)
+        out_lbl.set_halign(Gtk.Align.FILL)
+        out_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        choose_out_btn = Gtk.Button(label="Output .mid...")
+        out_row.append(out_lbl)
+        out_row.append(choose_out_btn)
+        box.append(out_row)
+
+        def on_pick_sheet(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Select Sheet Music PDF or Image")
+            flt = Gtk.FileFilter()
+            flt.set_name("Sheet Music (PDF, PNG, JPG, WebP, TIFF)")
+            for pat in ("*.pdf", "*.PDF", "*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.tif", "*.tiff"):
+                flt.add_pattern(pat)
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(flt)
+            fd.set_filters(store)
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.open_finish(res)
+                    if gf and gf.get_path():
+                        p = os.path.realpath(gf.get_path())
+                        state["sheet"] = p
+                        in_lbl.set_text(os.path.basename(p))
+                        state["output"] = os.path.splitext(p)[0] + "_OMR.mid"
+                        out_lbl.set_text(os.path.basename(state["output"]))
+                except GLib.Error:
+                    pass
+
+            fd.open(self, None, done)
+
+        def on_pick_out(_b: Gtk.Button) -> None:
+            fd = Gtk.FileDialog(title="Save Recognized MIDI As")
+            base_n = os.path.basename(state["output"] or "Sheet_OMR.mid")
+            fd.set_initial_name(base_n)
+
+            def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gf = d.save_finish(res)
+                    if gf and gf.get_path():
+                        p = gf.get_path()
+                        if not p.lower().endswith((".mid", ".midi")):
+                            p += ".mid"
+                        state["output"] = p
+                        out_lbl.set_text(os.path.basename(p))
+                except GLib.Error:
+                    pass
+
+            fd.save(self, None, done)
+
+        choose_in_btn.connect("clicked", on_pick_sheet)
+        choose_out_btn.connect("clicked", on_pick_out)
+
+        # Tempo & Page Range row
+        bpm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        auto_bpm_sw = Gtk.Switch(active=True)
+        auto_bpm_lbl = Gtk.Label(label="Auto Tempo (BPM)")
+        auto_bpm_lbl.set_hexpand(True)
+        auto_bpm_lbl.set_halign(Gtk.Align.START)
+        bpm_spin = Gtk.SpinButton.new_with_range(40, 220, 2)
+        bpm_spin.set_value(100)
+        bpm_spin.set_sensitive(False)
+        auto_bpm_sw.connect("notify::active", lambda sw, _p: bpm_spin.set_sensitive(not sw.get_active()))
+        bpm_row.append(auto_bpm_lbl)
+        bpm_row.append(auto_bpm_sw)
+        bpm_row.append(bpm_spin)
+        box.append(bpm_row)
+
+        pages_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pages_lbl = Gtk.Label(label="Pages (blank = All, or e.g. 1-4)")
+        pages_lbl.set_hexpand(True)
+        pages_lbl.set_halign(Gtk.Align.START)
+        pages_entry = Gtk.Entry()
+        pages_entry.set_placeholder_text("All")
+        pages_entry.set_width_chars(10)
+        pages_row.append(pages_lbl)
+        pages_row.append(pages_entry)
+        box.append(pages_row)
+
+        hw_modes = [
+            ("Auto (GPU if available, else CPU)", "auto"),
+            ("Force GPU (ONNX CUDA / ROCm)", "gpu"),
+            ("CPU Only", "cpu"),
+        ]
+        hw_dd = Gtk.DropDown.new_from_strings([h[0] for h in hw_modes])
+        box.append(hw_dd)
+
+        scan_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        scan_lbl = Gtk.Label(label="Enhance Scanned / Photo Sheet Lighting")
+        scan_lbl.set_hexpand(True)
+        scan_lbl.set_halign(Gtk.Align.START)
+        scan_sw = Gtk.Switch(active=False)
+        scan_row.append(scan_lbl)
+        scan_row.append(scan_sw)
+        box.append(scan_row)
+
+        xml_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        xml_lbl = Gtk.Label(label="Also save editable MusicXML (.musicxml)")
+        xml_lbl.set_hexpand(True)
+        xml_lbl.set_halign(Gtk.Align.START)
+        xml_sw = Gtk.Switch(active=True)
+        xml_row.append(xml_lbl)
+        xml_row.append(xml_sw)
+        box.append(xml_row)
+
+        stage_lbl = Gtk.Label(label="")
+        stage_lbl.add_css_class("gv-song-meta")
+        stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_visible(False)
+        box.append(stage_lbl)
+
+        prog_bar = Gtk.ProgressBar()
+        prog_bar.set_fraction(0.0)
+        prog_bar.set_visible(False)
+        box.append(prog_bar)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Cancel")
+        run_btn = Gtk.Button(label="Convert Sheet → MIDI")
+        run_btn.add_css_class("suggested-action")
+        btn_row.append(cancel_btn)
+        btn_row.append(run_btn)
+        box.append(btn_row)
+
+        def on_cancel(_b: Gtk.Button) -> None:
+            p = proc_holder["proc"]
+            if p is not None and p.poll() is None:
+                p.terminate()
+            dlg.close()
+
+        def on_run(_b: Gtk.Button) -> None:
+            sh_p = state["sheet"]
+            if not sh_p or not os.path.isfile(sh_p):
+                self._toast("Please choose a PDF or sheet image first")
+                return
+            out_p = state["output"] or (os.path.splitext(sh_p)[0] + "_OMR.mid")
+            hw_val = hw_modes[int(hw_dd.get_selected())][1]
+            cmd = [
+                _get_omr_python(),
+                OMR_WORKER,
+                sh_p,
+                out_p,
+                "--device",
+                hw_val,
+                "--json-progress",
+            ]
+            if not auto_bpm_sw.get_active():
+                cmd.extend(["--bpm", str(int(bpm_spin.get_value()))])
+            pg = pages_entry.get_text().strip()
+            if pg:
+                cmd.extend(["--pages", pg])
+            if scan_sw.get_active():
+                cmd.append("--enhance-scan")
+            if xml_sw.get_active():
+                cmd.append("--musicxml")
+
+            run_btn.set_sensitive(False)
+            choose_in_btn.set_sensitive(False)
+            choose_out_btn.set_sensitive(False)
+            stage_lbl.set_visible(True)
+            prog_bar.set_visible(True)
+            prog_bar.set_fraction(0.04)
+            stage_lbl.set_text("Starting Neural OMR worker...")
+
+            def worker() -> None:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                    proc_holder["proc"] = proc
+                    final_summary = None
+                    err_msg = None
+
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                msg = json.loads(line)
+                            except Exception:
+                                continue
+                            mtype = msg.get("type")
+                            if mtype == "progress":
+                                GLib.idle_add(prog_bar.set_fraction, float(msg.get("progress", 0.0)))
+                                GLib.idle_add(stage_lbl.set_text, str(msg.get("stage", "")))
+                            elif mtype == "done":
+                                final_summary = msg
+                            elif mtype == "error":
+                                err_msg = msg.get("error", "Unknown OMR conversion error")
+
+                    rc = proc.wait()
+                    if err_msg:
+                        GLib.idle_add(on_fail, err_msg)
+                    elif rc != 0:
+                        stderr_txt = proc.stderr.read() if proc.stderr else ""
+                        GLib.idle_add(on_fail, stderr_txt[-300:] or f"OMR worker exited with code {rc}")
+                    elif final_summary:
+                        GLib.idle_add(on_done, final_summary)
+                except Exception as exc:
+                    GLib.idle_add(on_fail, str(exc))
+
+            def on_done(summary: dict) -> None:
+                dlg.close()
+                mid_path = summary["output_midi"]
+                notes_n = summary.get("notes", 0)
+                bars_n = summary.get("measures", 0)
+                sec = summary.get("elapsed_sec", 0.0)
+                self.open_external_files([mid_path])
+                self._toast(f"PDF → MIDI: {notes_n} notes, {bars_n} bars in {sec}s", timeout=5)
+
+            def on_fail(err: str) -> None:
+                run_btn.set_sensitive(True)
+                choose_in_btn.set_sensitive(True)
+                choose_out_btn.set_sensitive(True)
+                stage_lbl.set_text(f"Error: {err}")
+                self._toast(f"PDF → MIDI failed: {err}", timeout=6)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        cancel_btn.connect("clicked", on_cancel)
+        run_btn.connect("clicked", on_run)
+        dlg.set_child(box)
+        dlg.present(self)
+        return dlg
 
     # ------------------------------------------------------------------ AI Audio Transcriber
     def _open_ai_transcriber_dialog(self, initial_audio_path: Optional[str] = None) -> None:

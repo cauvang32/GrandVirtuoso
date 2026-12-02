@@ -34,6 +34,7 @@ cp "$ROOT/README.md" "$PKG_DIR/"
 cp -r "$ROOT/grandvirtuoso" "$PKG_DIR/"
 cp -r "$ROOT/ai_transcriber" "$PKG_DIR/"
 cp -r "$ROOT/sheet_engraver" "$PKG_DIR/"
+cp -r "$ROOT/pdf_omr" "$PKG_DIR/"
 cp -r "$ROOT/assets/." "$PKG_DIR/assets/"
 cp "$ROOT/engine/grandvirtuoso_engine.dll" "$PKG_DIR/engine/"
 find "$PKG_DIR" -type d -name "__pycache__" -prune -exec rm -rf {} +

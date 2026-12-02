@@ -142,6 +142,15 @@ ASSET_CATALOG: List[AssetSpec] = [
         recommended=False,
     ),
     AssetSpec(
+        key="omr_runtime",
+        name="AI PDF Sheet-to-MIDI Engine (HOMR Neural OMR + ONNX)",
+        category="ai_runtime",
+        size_mb=450,
+        license_name="AGPLv3 / MIT",
+        description="Neural PDF & photo sheet music to MIDI + MusicXML converter (auto-detects NVIDIA GPU or CPU via uv).",
+        recommended=False,
+    ),
+    AssetSpec(
         key="bytedance_piano",
         name="ByteDance Piano High-Res CRNN Checkpoint",
         category="ai_model",
@@ -196,6 +205,10 @@ def user_ai_venv_dir() -> str:
     return os.path.join(get_user_data_dir(), "ai_venv")
 
 
+def user_omr_venv_dir() -> str:
+    return os.path.join(get_user_data_dir(), "omr_venv")
+
+
 def user_bin_dir() -> str:
     return os.path.join(get_user_data_dir(), "bin")
 
@@ -209,6 +222,15 @@ def _venv_python_path(venv_dir: str) -> str:
 def resolve_ai_python() -> Optional[str]:
     """Locate an installed AI venv Python interpreter in PROJECT_ROOT or per-user data dir."""
     for base in (os.path.join(PROJECT_ROOT, "ai_venv"), user_ai_venv_dir()):
+        py = _venv_python_path(base)
+        if os.path.isfile(py):
+            return py
+    return None
+
+
+def resolve_omr_python() -> Optional[str]:
+    """Locate an installed OMR venv Python interpreter in PROJECT_ROOT or per-user data dir."""
+    for base in (os.path.join(PROJECT_ROOT, "omr_venv"), user_omr_venv_dir()):
         py = _venv_python_path(base)
         if os.path.isfile(py):
             return py
@@ -292,6 +314,8 @@ def is_asset_installed(key: str) -> bool:
         return resolve_lilypond_bin() is not None
     if key == "ai_runtime":
         return resolve_ai_python() is not None
+    if key == "omr_runtime":
+        return resolve_omr_python() is not None
     if key == "bytedance_piano":
         return os.path.isfile(resolve_ai_model_path("bytedance_piano_F1_0.9677.pth"))
     if key == "yourmt3_moe":
@@ -643,6 +667,50 @@ def _install_ai_runtime(
     return venv_py
 
 
+def _install_omr_runtime(
+    progress_cb: Optional[Callable[[float, str], None]],
+    cancel_event: Optional[threading.Event],
+) -> str:
+    uv_bin = _ensure_uv_binary(progress_cb, cancel_event)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    venv_dir = user_omr_venv_dir()
+    if progress_cb:
+        progress_cb(0.20, "Creating isolated Python 3.11 OMR environment...")
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    _run_checked([uv_bin, "venv", "--python", "3.11", "--clear", venv_dir], "uv omr venv")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    venv_py = _venv_python_path(venv_dir)
+    has_nv = _has_nvidia_gpu()
+    homr_pkg = "homr[cuda]" if has_nv else "homr[cpu]"
+    hw_lbl = "ONNX CUDA GPU" if has_nv else "ONNX CPU"
+
+    if progress_cb:
+        progress_cb(0.42, f"Installing HOMR Neural OMR + music21 + mido ({hw_lbl})...")
+    try:
+        _run_checked([uv_bin, "pip", "install", "--python", venv_py, homr_pkg, "music21", "mido"], "HOMR install")
+    except Exception:
+        if has_nv:
+            _run_checked([uv_bin, "pip", "install", "--python", venv_py, "homr[cpu]", "music21", "mido"], "HOMR CPU install")
+        else:
+            raise
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    if progress_cb:
+        progress_cb(0.78, "Downloading HOMR Transformer & SegNet ONNX weights...")
+    _run_checked([venv_py, "-m", "homr.main", "--init"], "HOMR model weight initialization")
+
+    if progress_cb:
+        progress_cb(1.0, "AI PDF Sheet-to-MIDI engine installed!")
+    return venv_py
+
+
 def install_asset(
     key: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -745,6 +813,8 @@ def install_asset(
         return _install_lilypond(progress_cb, cancel_event)
     if key == "ai_runtime":
         return _install_ai_runtime(progress_cb, cancel_event)
+    if key == "omr_runtime":
+        return _install_omr_runtime(progress_cb, cancel_event)
     if key == "bytedance_piano":
         return _download_file(
             "https://zenodo.org/records/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1",
