@@ -21,7 +21,7 @@ from ai_transcriber.engines import (  # noqa: E402
     transcribe_transkun_v2,
 )
 from ai_transcriber.gpu_info import get_gpu_info, resolve_compute_profile  # noqa: E402
-from ai_transcriber.instruments import parse_instrument_selection  # noqa: E402
+from ai_transcriber.instruments import is_auto_instrument_selection, parse_instrument_selection  # noqa: E402
 from ai_transcriber.postprocess import (  # noqa: E402
     StemTranscription,
     clean_notes,
@@ -84,15 +84,23 @@ def run_transcription(
         st = transcribe_transkun_v2(audio_stereo, sr, device=device)
         stems = [st]
     elif mode == "target":
-        targets = parse_instrument_selection(instruments)
-        stems = transcribe_target_instruments(
-            audio_stereo,
-            sr,
-            target_instruments=targets,
-            arrange_to_target=True if arrange is None else arrange,
-            device=device,
-            progress_cb=lambda p, msg: _emit(json_progress, p, msg),
-        )
+        if is_auto_instrument_selection(instruments):
+            stems = transcribe_multi_instrument(
+                audio_stereo,
+                sr,
+                device=device,
+                progress_cb=lambda p, msg: _emit(json_progress, p, msg),
+            )
+        else:
+            targets = parse_instrument_selection(instruments)
+            stems = transcribe_target_instruments(
+                audio_stereo,
+                sr,
+                target_instruments=targets,
+                arrange_to_target=True if arrange is None else arrange,
+                device=device,
+                progress_cb=lambda p, msg: _emit(json_progress, p, msg),
+            )
     elif mode == "song-piano":
         stems = transcribe_target_instruments(
             audio_stereo,
@@ -165,7 +173,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--instruments",
         default="piano",
-        help="Comma-separated target instruments or preset ('piano', 'electronic', 'band', 'orchestra', 'all')",
+        help="Comma-separated target instruments or preset ('auto', 'piano', 'electronic', 'band', 'orchestra', 'all')",
     )
     parser.add_argument(
         "--arrange",

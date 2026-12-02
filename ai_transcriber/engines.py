@@ -15,6 +15,7 @@ from .instruments import (
     TARGET_BY_KEY,
     arrange_melody_to_target,
     consolidate_scattered_tracks,
+    is_auto_instrument_selection,
     parse_instrument_selection,
     program_to_instrument_key,
     refine_electronic_timbre,
@@ -1334,7 +1335,10 @@ def transcribe_target_instruments(
     device: str = "auto",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[StemTranscription]:
-    """Arrange full song onto target instrument(s), or extract only original stems when arrange_to_target=False."""
+    """Arrange full song onto target instrument(s), auto-detect mix ('auto'), or extract original stems."""
+    if is_auto_instrument_selection(target_instruments):
+        return transcribe_multi_instrument(audio_stereo, sr, device=device, progress_cb=progress_cb)
+
     targets = parse_instrument_selection(",".join(target_instruments) if target_instruments else "piano")
     profile = resolve_compute_profile(device)
     dev_lbl = str(profile["display_label"])

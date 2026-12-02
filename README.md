@@ -99,7 +99,7 @@ Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmp
 ### AI Audio → MIDI Transcriber (`ai_transcriber/`)
 - **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on detected VRAM and RAM.
   - **Solo / Dual-AI Ensemble Piano (`--mode solo`, `--mode ensemble`)**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** consensus with sustain pedal (`CC64`) capture.
-  - **Full Song → Piano Cover / Chosen Instrument(s) (`--mode target`, Cover Arrangement default)**: Translates the entire song (lead melody + vocal/solo transitions + voiced accompaniment + bass + sustain pedal, zero dead silence) onto a 2-hand **Grand Piano Cover** or any chosen subset of 12 instruments (**Grand Piano**, **Electric Piano**, **Acoustic/Electric Guitar**, **Bass / Synth Bass**, **Synth Lead**, **Synth Pad**, **Strings**, **Brass**, **Winds**, **Vocals**, **Drum Kit**); pass `--no-arrange` (or toggle off in GUI) to extract only the original stem.
+  - **Full Song → Auto-Detect / Chosen Instrument(s) (`--mode target`)**: Choose **`auto`** (`--instruments auto`, GUI Auto-Detect default) when you do not know which instruments are in the song to automatically detect every instrument in the mix, OR pick **Grand Piano Cover** / any chosen subset of 12 instruments (**Grand Piano**, **Electric Piano**, **Acoustic/Electric Guitar**, **Bass / Synth Bass**, **Synth Lead**, **Synth Pad**, **Strings**, **Brass**, **Winds**, **Vocals**, **Drum Kit**) with zero-silence Full-Song Cover arrangement (pass `--no-arrange` or toggle off in GUI to extract only the original stem).
   - **Ultra-Studio Multi-Instrument (`--mode multi`)**: Fine-tuned **HTDemucs_ft** 4-stem separation + **YourMT3+ `YPTF.MoE+Multi (PS)`** + **Hybrid Sub-Bass Tracker** (fuses `YourMT3+` with onset-aware `pyin` for pure electronic/synth sub-bass) + **Instrument-Aware Stutter-Stitching** (merges choppy micro-fragments on sustained Strings/Synths/Bass) + **Anti-Scatter Track Consolidation** (cleans fragmented GM classes into cohesive FL Studio-ready tracks) + vocal bleed guard + **STFT Velocity Reconstruction** + Channel 9 Drums.
 
 ### Human-Playable Sheet Music PDF Studio (`sheet_engraver/`)
@@ -143,9 +143,10 @@ Choose a preset directly from **VST & Banks → Studio Rig Preset**, or configur
 
 ### Command-Line Tools (when running from source or inside `ai_venv` / `omr_venv`)
 ```bash
-# Transcribe solo piano, chosen instrument(s), or full electronic/orchestral mix (Auto GPU / iGPU / CPU)
+# Transcribe solo piano, auto-detected full mix, chosen instrument(s), or Ultra-Studio multi-track (Auto GPU / iGPU / CPU)
 grandvirtuoso-ai song.mp3 song.mid --mode solo --device auto
-grandvirtuoso-ai song.mp3 piano.mid --mode target --instruments piano --arrange --device auto
+grandvirtuoso-ai song.mp3 auto_detected.mid --mode target --instruments auto --device auto
+grandvirtuoso-ai song.mp3 piano_cover.mid --mode target --instruments piano --arrange --device auto
 grandvirtuoso-ai electronic_song.mp3 synth_bass_drums.mid --mode target --instruments synth_lead,bass,drums --device auto
 grandvirtuoso-ai electronic_song.mp3 full_multi.mid --mode multi --device auto
 

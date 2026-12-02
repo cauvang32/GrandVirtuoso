@@ -50,8 +50,14 @@ def _verify_general_postprocess_unit() -> None:
     """Verify general-purpose stutter stitching, track consolidation & pure sub-bass tracking."""
     import numpy as np
     from ai_transcriber.engines import _extract_sub_bass_notes
-    from ai_transcriber.instruments import consolidate_scattered_tracks
+    from ai_transcriber.instruments import consolidate_scattered_tracks, is_auto_instrument_selection, parse_instrument_selection
     from ai_transcriber.postprocess import NoteEvent, StemTranscription, stitch_stuttered_notes
+
+    assert is_auto_instrument_selection("auto")
+    assert is_auto_instrument_selection("auto-detect")
+    assert is_auto_instrument_selection(["auto"])
+    assert not is_auto_instrument_selection("piano")
+    assert parse_instrument_selection("piano") == ["piano"]
 
     print("=== 0. General-Purpose Stutter-Stitcher, Anti-Scatter & Sub-Bass Unit Checks ===")
     # 0a. Stutter-stitcher collapses 12x55ms rapid fragments separated by 8ms gaps on Synth Lead & Strings

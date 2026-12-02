@@ -2800,7 +2800,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         # AI Mode dropdown
         modes = [
             ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
-            ("Full Song → Piano Cover / Chosen Instrument(s)", "target"),
+            ("Full Song → Auto-Detect / Chosen Instrument(s)", "target"),
             ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
             ("Full Song → All Instruments Ultra-Studio (Stem + YourMT3+ MoE)", "multi"),
         ]
@@ -2811,11 +2811,22 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
 
-        # Target Instrument Set List panel (visible when 'target' mode is chosen; Piano checked by default)
+        # Target Instrument Set List panel (visible when 'target' mode is chosen; Auto-Detect ON by default)
         target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         target_box.set_visible(False)
 
-        t_hdr = Gtk.Label(label="TARGET INSTRUMENT SET LIST (PIANO DEFAULT)")
+        auto_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        auto_inst_lbl = Gtk.Label(label="Auto-Detect Instruments in Song (recommended if unsure)")
+        auto_inst_lbl.add_css_class("gv-slider-label")
+        auto_inst_lbl.set_hexpand(True)
+        auto_inst_lbl.set_halign(Gtk.Align.START)
+        auto_inst_lbl.set_wrap(True)
+        auto_inst_sw = Gtk.Switch(active=True)
+        auto_inst_row.append(auto_inst_lbl)
+        auto_inst_row.append(auto_inst_sw)
+        target_box.append(auto_inst_row)
+
+        t_hdr = Gtk.Label(label="TARGET INSTRUMENTS: AUTO-DETECT (DETECTS ALL INSTRUMENTS IN SONG)")
         t_hdr.add_css_class("gv-section-label")
         t_hdr.set_halign(Gtk.Align.START)
         target_box.append(t_hdr)
@@ -2844,9 +2855,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             t_grid.attach(cb, idx % 3, idx // 3, 1, 1)
 
         def _apply_preset(keys: List[str]) -> None:
+            auto_inst_sw.set_active(False)
             kset = set(keys)
             for k, cb in target_checks.items():
                 cb.set_active(k in kset)
+
+        auto_btn = Gtk.Button(label="Auto")
+        auto_btn.set_tooltip_text("Automatically detect all instruments used in the song")
+        auto_btn.connect("clicked", lambda _b: auto_inst_sw.set_active(True))
+        preset_row.append(auto_btn)
 
         for p_lbl, p_keys in [
             ("Piano", ["piano"]),
@@ -2872,6 +2889,19 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         arr_row.append(arr_lbl)
         arr_row.append(arrange_sw)
         target_box.append(arr_row)
+
+        def _sync_target_auto_ui(*_args) -> None:
+            is_auto = auto_inst_sw.get_active()
+            t_grid.set_sensitive(not is_auto)
+            arr_row.set_sensitive(not is_auto)
+            t_hdr.set_text(
+                "TARGET INSTRUMENTS: AUTO-DETECT (DETECTS ALL INSTRUMENTS IN SONG)"
+                if is_auto
+                else "TARGET INSTRUMENT SET LIST (CUSTOM / COVER)"
+            )
+
+        auto_inst_sw.connect("notify::active", _sync_target_auto_ui)
+        _sync_target_auto_ui()
 
         box.append(target_box)
 
@@ -2969,12 +2999,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             else:
                 cmd.append("--no-split-hands")
             if mode_val == "target":
-                chosen_insts = [k for k, cb in target_checks.items() if cb.get_active()] or ["piano"]
-                cmd.extend(["--instruments", ",".join(chosen_insts)])
-                if arrange_sw.get_active():
-                    cmd.append("--arrange")
+                if auto_inst_sw.get_active():
+                    cmd.extend(["--instruments", "auto"])
                 else:
-                    cmd.append("--no-arrange")
+                    chosen_insts = [k for k, cb in target_checks.items() if cb.get_active()] or ["piano"]
+                    cmd.extend(["--instruments", ",".join(chosen_insts)])
+                    if arrange_sw.get_active():
+                        cmd.append("--arrange")
+                    else:
+                        cmd.append("--no-arrange")
 
             run_btn.set_sensitive(False)
             choose_in_btn.set_sensitive(False)

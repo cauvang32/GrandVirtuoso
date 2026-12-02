@@ -159,6 +159,20 @@ INSTRUMENT_PRESETS: Dict[str, List[str]] = {
 }
 
 
+def is_auto_instrument_selection(spec: Optional[object]) -> bool:
+    """Return True when the user selected automatic full-song instrument detection ('auto')."""
+    if spec is None:
+        return False
+    if isinstance(spec, (list, tuple)):
+        if len(spec) != 1:
+            return False
+        raw = str(spec[0])
+    else:
+        raw = str(spec)
+    tok = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    return tok in ("auto", "auto_detect")
+
+
 def parse_instrument_selection(spec: Optional[str]) -> List[str]:
     """Parse comma-separated target instrument keys or preset names (defaults to ['piano'])."""
     if not spec or not spec.strip():
