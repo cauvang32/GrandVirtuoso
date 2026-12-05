@@ -122,8 +122,13 @@ def _resolve_device_and_dtype(req_device: str, model_size: str) -> Tuple[str, st
     return "cpu", "float32", "CPU Mode", 0
 
 
-def _resolve_quant_mode(req_quant: str, dev: str, vram_mb: int, model_size: str) -> str:
-    """Resolve effective weight quantization mode from user selection and device VRAM."""
+def _resolve_quant_mode(
+    req_quant: str, dev: str, vram_mb: int, model_size: str, free_mb: Optional[int] = None
+) -> str:
+    """Resolve effective weight quantization mode from user selection and *free* device VRAM.
+
+    FP16 is ~2x faster than INT8 at decode time, so it is preferred whenever it fits.
+    """
     q = (req_quant or "auto").strip().lower()
     if q in ("int8", "int4", "fp16", "fp32"):
         if q == "fp16" and dev == "cpu":
@@ -131,16 +136,15 @@ def _resolve_quant_mode(req_quant: str, dev: str, vram_mb: int, model_size: str)
         return q
     # Smart auto selection
     if dev == "cuda":
+        avail = int(free_mb) if free_mb else int(vram_mb)
         if model_size == "large":
-            if vram_mb > 0 and vram_mb <= 4608:
-                return "int4"
-            if vram_mb == 0 or vram_mb <= 10752:
+            if avail >= 4300:
+                return "fp16"
+            if avail >= 2600:
                 return "int8"
-            return "fp16"
+            return "int4"
         if model_size == "medium":
-            if vram_mb > 0 and vram_mb <= 3584:
-                return "int8"
-            return "fp16"
+            return "int8" if 0 < avail <= 2000 else "fp16"
         return "fp16"
     if dev == "mps":
         return "int8" if model_size == "large" else "fp16"
@@ -442,6 +446,7 @@ def _reconstruct_midi_velocities_and_polish(
     clean_level: str,
     split_hands: bool,
     solo_spec: Optional[Tuple[int, str]] = None,
+    stitch_boundaries: bool = True,
 ) -> Tuple[bytes, int, int, float]:
     """Add dynamic audio-driven note velocities, clean micro-glitches, and split piano hands."""
     import mido
@@ -578,6 +583,26 @@ def _reconstruct_midi_velocities_and_polish(
                 continue
             v = estimate_vel(p, s0, is_drum, prog)
             filtered_pairs.append((ts, te, p, v))
+        if stitch_boundaries and not is_drum and len(filtered_pairs) > 1:
+            by_p: Dict[int, List[Tuple[int, int, int, int]]] = defaultdict(list)
+            for pair in filtered_pairs:
+                by_p[pair[2]].append(pair)
+            stitched: List[Tuple[int, int, int, int]] = []
+            for p_notes in by_p.values():
+                p_notes.sort(key=lambda x: x[0])
+                merged = [p_notes[0]]
+                for ts2, te2, p, v2 in p_notes[1:]:
+                    ts1, te1, _p, v1 = merged[-1]
+                    end1_sec = tick_to_sec(te1)
+                    st2_sec = tick_to_sec(ts2)
+                    near_bnd = end1_sec >= 4.9 and abs(end1_sec - round(end1_sec / 5.0) * 5.0) <= 0.08
+                    if near_bnd and (-0.02 <= (st2_sec - end1_sec) <= 0.08):
+                        merged[-1] = (ts1, max(te1, te2), p, max(v1, v2))
+                    else:
+                        merged.append((ts2, te2, p, v2))
+                stitched.extend(merged)
+            stitched.sort(key=lambda x: (x[0], x[2]))
+            filtered_pairs = stitched
         if filtered_pairs:
             note_tracks.append(
                 {
@@ -685,6 +710,229 @@ def _reconstruct_midi_velocities_and_polish(
     return buf.getvalue(), total_notes, written_tracks, initial_bpm
 
 
+CANDIDATE_RECOVERY = [
+    "acoustic_piano",
+    "string_ensemble",
+    "flutes",
+    "brass_section",
+]
+
+
+def _free_vram_mb() -> int:
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    try:
+        torch.cuda.empty_cache()
+        return int(torch.cuda.mem_get_info()[0] // (1024 * 1024))
+    except Exception:
+        return 0
+
+
+def _auto_batch(max_b: int = 4) -> int:
+    """Pick a decode batch size from free VRAM while reserving 1.2 GB safety headroom."""
+    free = _free_vram_mb()
+    if free <= 0:
+        return 1
+    return max(1, min(max_b, int((free - 1200) // 800)))
+
+
+def _collect(model, wav, instruments, batch_size: int, prelude: bool, progress_cb=None) -> list:
+    """Run model.transcribe and return Start/End events, halving batch size on CUDA OOM."""
+    import gc
+    import torch
+    from muscriptor.events import ProgressEvent
+
+    bs = max(1, int(batch_size))
+    while True:
+        try:
+            events = []
+            for ev in model.transcribe(
+                (wav, 16000),
+                instruments=instruments,
+                batch_size=bs,
+                prelude_forcing=bool(prelude and bs == 1),
+            ):
+                if isinstance(ev, ProgressEvent):
+                    if progress_cb:
+                        progress_cb(ev.completed, ev.total)
+                else:
+                    events.append(ev)
+            return events
+        except torch.cuda.OutOfMemoryError:
+            gc.collect()
+            torch.cuda.empty_cache()
+            if bs <= 1:
+                raise
+            bs = max(1, bs // 2)
+            print(f"[recover] CUDA OOM -> retrying with batch_size={bs}", file=sys.stderr, flush=True)
+
+
+class _Salience:
+    """Audio check: does a candidate (pitch, onset) really have energy in the original mix?"""
+
+    def __init__(self, wav_tensor, sr: int = 16000):
+        import numpy as np
+        import torch
+
+        mono = wav_tensor.detach().cpu().float().reshape(wav_tensor.shape[0], -1).mean(0)
+        self.n_fft = 4096
+        hop = 256
+        stft = torch.stft(
+            mono, n_fft=self.n_fft, hop_length=hop, window=torch.hann_window(self.n_fft), return_complex=True
+        )
+        self.mag = torch.abs(stft).numpy()
+        self.np = np
+        self.fps = sr / float(hop)
+        self.hz = sr / float(self.n_fft)
+        self.nb, self.nf = self.mag.shape
+        self.b0 = max(1, int(50.0 / self.hz))
+        self.b1 = min(self.nb, int(4000.0 / self.hz))
+
+    def _e(self, f: float, f0: int, f1: int) -> float:
+        if f >= 7600.0:
+            return 0.0
+        k = int(round(f / self.hz))
+        lo, hi = max(0, k - 1), min(self.nb, k + 2)
+        if hi <= lo:
+            return 0.0
+        return float(self.mag[lo:hi, f0:f1].max(axis=0).mean())
+
+    def verify(self, pitch: int, t: float) -> bool:
+        np = self.np
+        f0i = max(0, min(self.nf - 1, int(t * self.fps)))
+        f1i = max(f0i + 1, min(self.nf, int((t + 0.12) * self.fps) + 1))
+        f0 = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        e0 = self._e(f0, f0i, f1i)
+        sal = e0 + 0.6 * self._e(2 * f0, f0i, f1i) + 0.35 * self._e(3 * f0, f0i, f1i)
+        ref = float(np.percentile(self.mag[self.b0 : self.b1, f0i:f1i], 95)) if self.b1 > self.b0 else 0.0
+        if ref <= 0.0:
+            return False
+        if 20.0 * np.log10(sal / ref + 1e-9) < -22.0:
+            return False
+        if pitch >= 48:
+            up = self._e(f0 * 2 ** (1 / 12), f0i, f1i)
+            dn = self._e(f0 * 2 ** (-1 / 12), f0i, f1i)
+            if e0 < 0.65 * max(up, dn):
+                return False
+        return True
+
+
+class _NoteIndex:
+    """Reference non-drum notes for novelty tests (allows distinct octaves)."""
+
+    def __init__(self):
+        self.by_pitch: Dict[int, List[Tuple[float, float]]] = defaultdict(list)
+
+    def add(self, start: float, end: float, pitch: int) -> None:
+        import bisect
+
+        bisect.insort(self.by_pitch[pitch], (start, end))
+
+    def is_novel(self, pitch: int, t: float, tol: float = 0.06) -> bool:
+        import bisect
+
+        lst = self.by_pitch.get(pitch)
+        if lst:
+            i = bisect.bisect_right(lst, (t + tol, float("inf"))) - 1
+            for j in range(i, max(-1, i - 4), -1):
+                s, e = lst[j]
+                if abs(s - t) <= tol or (s <= t <= e):
+                    return False
+        return True
+
+
+def _events_to_pairs(events) -> List[Tuple[float, float, int, str]]:
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+
+    ends = {id(e.start_event): e.end_time for e in events if isinstance(e, NoteEndEvent)}
+    out = []
+    for e in events:
+        if isinstance(e, NoteStartEvent) and e.instrument != "drums":
+            out.append((e.start_time, ends.get(id(e), e.start_time + 0.5), e.pitch, e.instrument))
+    return out
+
+
+def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: bool, size_lbl: str):
+    """Sequential (tie-forced) decoding is the most accurate for notes, but its forced ties can lock
+    the whole song onto one instrument. Use an unconstrained batched pass purely as an *instrument
+    detector*: instruments it reliably finds that the sequential pass (almost) never emitted are
+    added from that pass, after an audio salience check.
+    Returns (extra_events, {instrument: count}).
+    """
+    import numpy as np
+    import torch
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+
+    seg = 80000
+    base_pairs = _events_to_pairs(base_events)
+    base_count: Dict[str, int] = defaultdict(int)
+    for _s, _e, _p, inst in base_pairs:
+        base_count[inst] += 1
+
+    wav = wav_tensor.detach().float()
+    if wav.dim() == 1:
+        wav = wav.unsqueeze(0)
+    n_chunks = int(np.ceil(wav.shape[-1] / seg))
+    eligible = []
+    for k in range(n_chunks):
+        chunk = wav[:, k * seg : (k + 1) * seg]
+        rms = float(torch.sqrt(torch.mean(chunk**2)).item())
+        if 20.0 * np.log10(rms + 1e-9) >= -45.0:
+            eligible.append(k)
+    if not eligible:
+        return [], {}
+    pick = sorted({eligible[int(i)] for i in np.linspace(0, len(eligible) - 1, min(10, len(eligible)))})
+    pieces = []
+    for k in pick:
+        chunk = wav[:, k * seg : (k + 1) * seg]
+        if chunk.shape[-1] < seg:
+            chunk = torch.nn.functional.pad(chunk, (0, seg - chunk.shape[-1]))
+        pieces.append(chunk)
+    sample = torch.cat(pieces, dim=-1)
+
+    _emit(json_progress, 0.72, "Scanning for instruments the sequential pass may have missed...")
+    sample_events = _collect(model, sample, None, _auto_batch(4), False)
+    found: Dict[str, int] = defaultdict(int)
+    for e in sample_events:
+        if isinstance(e, NoteStartEvent) and e.instrument != "drums":
+            found[e.instrument] += 1
+    detected = [
+        inst
+        for inst, n in sorted(found.items(), key=lambda kv: -kv[1])
+        if n >= 12 and base_count.get(inst, 0) < 20
+    ][:3]
+    print(
+        f"[recover] sample instruments={dict(found)} base={dict(base_count)} -> missing={detected}",
+        file=sys.stderr,
+        flush=True,
+    )
+    if not detected:
+        return [], {}
+
+    _emit(json_progress, 0.76, f"MuScriptor {size_lbl} recovering {', '.join(d.replace('_', ' ') for d in detected)}...")
+
+    def pcb(done, tot):
+        _emit(json_progress, 0.76 + 0.12 * done / float(max(1, tot)), f"Recovering missed instruments ({done}/{tot} chunks)...")
+
+    evs = _collect(model, wav_tensor, None, _auto_batch(4), False, pcb)
+    sal = _Salience(wav_tensor)
+    ends = {id(e.start_event): e for e in evs if isinstance(e, NoteEndEvent)}
+    kept_events: list = []
+    counts: Dict[str, int] = defaultdict(int)
+    for e in sorted((x for x in evs if isinstance(x, NoteStartEvent)), key=lambda x: x.start_time):
+        if e.instrument not in detected or not sal.verify(e.pitch, e.start_time):
+            continue
+        e.index += 10_000_000
+        kept_events.append(e)
+        end_ev = ends.get(id(e))
+        if end_ev is not None:
+            kept_events.append(end_ev)
+        counts[e.instrument] += 1
+    return kept_events, dict(counts)
+
+
 def run_muscriptor(
     input_audio: str,
     output_midi: Optional[str] = None,
@@ -697,6 +945,8 @@ def run_muscriptor(
     split_hands: bool = True,
     hf_token: Optional[str] = None,
     json_progress: bool = False,
+    recover: str = "auto",
+    speed: str = "accurate",
 ) -> dict:
     t0 = time.perf_counter()
     if not output_midi:
@@ -714,8 +964,9 @@ def run_muscriptor(
     from muscriptor.utils.midi import ExportOptions, resolve_grid
 
     dev, _dtype_str, dev_lbl, vram_mb = _resolve_device_and_dtype(device, model_size)
-    quant_mode = _resolve_quant_mode(quant, dev, vram_mb, model_size)
-    quant_lbl = _quant_display_label(quant_mode)
+    quant_mode = ""
+    quant_lbl = ""
+    recovered: Dict[str, int] = {}
 
     # Map instrument selection for solo-instrument mode
     inst_filter: Optional[List[str]] = None
@@ -747,6 +998,8 @@ def run_muscriptor(
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
 
+        quant_mode = _resolve_quant_mode(quant, dev, vram_mb, model_size, free_mb=_free_vram_mb())
+        quant_lbl = _quant_display_label(quant_mode)
         _emit(json_progress, 0.14, f"Loading MuScriptor {size_lbl} ({quant_lbl}) on {dev_lbl}...")
         try:
             model = _load_quantized_muscriptor_model(model_size=model_size, dev=dev, quant_mode=quant_mode)
@@ -758,22 +1011,30 @@ def run_muscriptor(
             ) from exc
 
         try:
-            collected_events = []
-            for ev in model.transcribe(
-                (wav_tensor, 16000),
-                instruments=inst_filter,
-                prelude_forcing=True,
-            ):
-                if isinstance(ev, ProgressEvent):
-                    frac = ev.completed / float(max(1, ev.total))
-                    pct = 0.24 + 0.64 * frac
-                    _emit(
-                        json_progress,
-                        pct,
-                        f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({ev.completed}/{ev.total} chunks)...",
+            do_recover = recover == "auto" and mode == "full" and speed != "fast"
+            hi = 0.72 if do_recover else 0.88
+
+            def main_cb(done, tot):
+                _emit(
+                    json_progress,
+                    0.24 + (hi - 0.24) * done / float(max(1, tot)),
+                    f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({done}/{tot} chunks)...",
+                )
+
+            if speed == "fast":
+                collected_events = _collect(model, wav_tensor, inst_filter, _auto_batch(4), False, main_cb)
+            else:
+                collected_events = _collect(model, wav_tensor, inst_filter, 1, True, main_cb)
+
+            if do_recover:
+                try:
+                    extra, recovered = _recover_missed_instruments(
+                        model, wav_tensor, collected_events, json_progress, size_lbl
                     )
-                else:
-                    collected_events.append(ev)
+                    collected_events.extend(extra)
+                except Exception as exc:  # recovery must never fail the job
+                    print(f"Warning: instrument recovery skipped: {exc}", file=sys.stderr, flush=True)
+                    recovered = {}
 
             if torch.cuda.is_available():
                 peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 1)
@@ -794,6 +1055,7 @@ def run_muscriptor(
                 clean_level=clean_level,
                 split_hands=split_hands,
                 solo_spec=solo_spec,
+                stitch_boundaries=(speed == "fast"),
             )
             if bpm <= 20.0:
                 bpm = parsed_bpm
@@ -824,6 +1086,8 @@ def run_muscriptor(
         "device": f"{dev_lbl} • {quant_lbl}",
         "quant": quant_mode,
         "peak_vram_mb": peak_vram_mb,
+        "recovered": recovered,
+        "speed": speed,
         "model": f"MuScriptor-{model_size}",
     }
     if json_progress:
@@ -850,6 +1114,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--instrument", default="auto", help="Solo instrument key when --mode solo-instrument")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--quant", choices=["auto", "int8", "int4", "fp16", "fp32"], default="auto")
+    parser.add_argument("--recover", choices=["auto", "off"], default="auto")
+    parser.add_argument("--speed", choices=["accurate", "fast"], default="accurate")
     parser.add_argument("--clean", choices=["off", "balanced", "strict"], default="balanced")
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
@@ -860,7 +1126,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.check_auth:
         dev, _dt, dev_lbl, vram_mb = _resolve_device_and_dtype("auto", args.model)
-        eff_q = _resolve_quant_mode(args.quant, dev, vram_mb, args.model)
+        eff_q = _resolve_quant_mode(args.quant, dev, vram_mb, args.model, free_mb=_free_vram_mb())
         print(
             json.dumps(
                 {
@@ -888,6 +1154,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             instrument=args.instrument,
             device=args.device,
             quant=args.quant,
+            recover=args.recover,
+            speed=args.speed,
             clean_level=args.clean,
             split_hands=args.split_hands,
             hf_token=args.hf_token,

@@ -3223,16 +3223,48 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_quant_lbl.add_css_class("gv-slider-label")
         mus_quant_lbl.set_hexpand(True)
         mus_quant_lbl.set_halign(Gtk.Align.START)
+        mus_quant_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         mus_quants = [
-            ("Auto — Smart Quantization (Recommended)", "auto"),
-            ("INT8 Weight-Only (~1.8 GB VRAM • Near-Lossless)", "int8"),
-            ("INT4 Weight-Only (~1.2 GB VRAM • Ultra-Low VRAM)", "int4"),
-            ("FP16 Half Precision (~3.3 GB VRAM)", "fp16"),
+            ("Auto — FP16 if VRAM allows, else INT8/INT4 (Recommended)", "auto"),
+            ("FP16 Half Precision (~3.4 GB • Fastest)", "fp16"),
+            ("INT8 Weight-Only (~2.1 GB • Low VRAM)", "int8"),
+            ("INT4 Weight-Only (~1.5 GB • Ultra-Low VRAM)", "int4"),
         ]
         mus_quant_dd = Gtk.DropDown.new_from_strings([q[0] for q in mus_quants])
+        mus_quant_dd.set_hexpand(True)
         mus_quant_row.append(mus_quant_lbl)
         mus_quant_row.append(mus_quant_dd)
         muscriptor_box.append(mus_quant_row)
+
+        mus_recover_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_recover_lbl = Gtk.Label(label="Missed-Instrument Recovery")
+        mus_recover_lbl.add_css_class("gv-slider-label")
+        mus_recover_lbl.set_halign(Gtk.Align.START)
+        mus_recover_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        mus_recovers = [
+            ("Smart Recovery — add instruments the main pass missed (Recommended)", "auto"),
+            ("Off — single pass (faster)", "off"),
+        ]
+        mus_recover_dd = Gtk.DropDown.new_from_strings([r[0] for r in mus_recovers])
+        mus_recover_dd.set_hexpand(True)
+        mus_recover_row.append(mus_recover_lbl)
+        mus_recover_row.append(mus_recover_dd)
+        muscriptor_box.append(mus_recover_row)
+
+        mus_speed_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_speed_lbl = Gtk.Label(label="Decoding")
+        mus_speed_lbl.add_css_class("gv-slider-label")
+        mus_speed_lbl.set_halign(Gtk.Align.START)
+        mus_speed_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        mus_speeds = [
+            ("Accurate — sequential tie-forced (Recommended, best notes)", "accurate"),
+            ("Fast — batched (~3× faster, may miss notes)", "fast"),
+        ]
+        mus_speed_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_speeds])
+        mus_speed_dd.set_hexpand(True)
+        mus_speed_row.append(mus_speed_lbl)
+        mus_speed_row.append(mus_speed_dd)
+        muscriptor_box.append(mus_speed_row)
 
         solo_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         solo_inst_row.set_visible(False)
@@ -3434,6 +3466,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             sel_mode = modes[int(mode_dd.get_selected())][1]
             target_box.set_visible(sel_mode == "target")
             muscriptor_box.set_visible(sel_mode in ("muscriptor_full", "muscriptor_solo"))
+            mus_recover_row.set_visible(sel_mode == "muscriptor_full")
             solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
 
         mode_dd.connect("notify::selected", _on_mode_changed)
@@ -3532,6 +3565,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     return
                 mus_model = mus_sizes[int(mus_size_dd.get_selected())][1]
                 mus_quant = mus_quants[int(mus_quant_dd.get_selected())][1]
+                mus_recover = mus_recovers[int(mus_recover_dd.get_selected())][1]
+                mus_speed = mus_speeds[int(mus_speed_dd.get_selected())][1]
                 solo_inst = solo_inst_specs[int(solo_inst_dd.get_selected())][1]
                 cmd = [
                     cur_mus_py,
@@ -3542,6 +3577,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     mus_model,
                     "--quant",
                     mus_quant,
+                    "--recover",
+                    mus_recover,
+                    "--speed",
+                    mus_speed,
                     "--mode",
                     "full" if mode_val == "muscriptor_full" else "solo-instrument",
                     "--instrument",
@@ -3607,6 +3646,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             hw_dd.set_sensitive(False)
             mus_size_dd.set_sensitive(False)
             mus_quant_dd.set_sensitive(False)
+            mus_recover_dd.set_sensitive(False)
+            mus_speed_dd.set_sensitive(False)
             solo_inst_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
@@ -3678,6 +3719,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 hw_dd.set_sensitive(True)
                 mus_size_dd.set_sensitive(True)
                 mus_quant_dd.set_sensitive(True)
+                mus_recover_dd.set_sensitive(True)
+                mus_speed_dd.set_sensitive(True)
                 solo_inst_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)
