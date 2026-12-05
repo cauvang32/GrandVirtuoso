@@ -1,5 +1,6 @@
 # Python environments & caches
 ai_venv/
+muscriptor_venv/
 omr_venv/
 __pycache__/
 *.py[cod]

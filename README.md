@@ -42,6 +42,7 @@ You do **not** have to hunt for SoundFonts, VST plugins, or install Python manua
 3. Want even richer sounds or AI MP3 → MIDI? In the same **Get Add-ons** window you can optionally click **Download** on:
    - **Salamander Grand Piano V3 (Yamaha C5 — 1.2 GB SF2)**, **FluidR3 GM (.sf2)**, **Sonatina Symphonic Orchestra (.sf2)**
    - **Surge XT 1.3.4 (VST3 + CLAP)** synthesizer & FX suite
+   - **MuScriptor 1.3B Next-Gen Engine (`muscriptor-large`)** (~2.6 GB isolated runtime — Kyutai + Mirelo flagship multi-instrument & solo-instrument Transformer; requires free one-click CC BY-NC 4.0 license accept & read token on Hugging Face)
    - **AI Audio-to-MIDI Engine** (~2.2 GB — downloads standalone `uv` + Python 3.11 + PyTorch, **automatically installing CUDA 12.4 if you have an NVIDIA GPU or CPU mode otherwise** — no prior Python install required)
    - **ByteDance Piano CRNN (164 MB)** & **YourMT3+ MoE (724 MB)** neural checkpoints for maximum solo piano and multi-instrument AI accuracy.
 4. *(Optional for MP3 / M4A / FLAC AI transcription & 320 kbps MP3 audio export)* Install **FFmpeg** once from PowerShell or Command Prompt:
@@ -97,6 +98,8 @@ Install GTK4, Libadwaita, PyGObject, Cairo, PulseAudio/PipeWire client, and FFmp
 - **60 fps GTK4 + Libadwaita Piano Roll Visualizer**: Falling-notes waterfall, measure grid, sustain pedal glow, track colors, interactive 88-key grand piano, A–B loop, tempo/transpose controls, and offline **24-bit WAV / FLAC / 320 kbps MP3** export.
 
 ### AI Audio → MIDI Transcriber (`ai_transcriber/`)
+- **Full Song — MuScriptor 1.3B (`muscriptor_worker.py`)**: Kyutai + Mirelo's flagship 1.3B Transformer (`muscriptor-large`, plus `medium` 300M / `small` 100M) pretrained on 1.45M MIDIs and fine-tuned on 170,000 real recordings — more than 2× higher real-song accuracy, natural note durations, STFT-reconstructed dynamics, and automatic beat alignment. Requires a free [Hugging Face CC BY-NC 4.0 license accept](https://huggingface.co/MuScriptor/muscriptor-large) + Read Token (saved once in the AI Studio dialog).
+- **Solo Other Instrument — MuScriptor 1.3B (`--mode solo-instrument`)**: Dedicated single-instrument transcription for non-piano MP3s (**Acoustic / Electric Guitar, Violin, Cello, Sax, Flute, Trumpet, Electric Bass, Lead Vocals, Drums**) with hard instrument-token constraint so no other instrument bleeds in.
 - **Auto Hardware Compute Profile (`--device auto`)**: Automatically adapts batch sizes, separation shifts, and backend across **NVIDIA GPUs (CUDA)**, **AMD GPUs (ROCm)**, **Integrated GPUs (Intel XPU / Windows DirectML / Apple MPS)**, and multi-core **CPU** based on detected VRAM and RAM.
   - **Solo / Dual-AI Ensemble Piano (`--mode solo`, `--mode ensemble`)**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** consensus with sustain pedal (`CC64`) capture.
   - **Full Song → Auto-Detect / Chosen Instrument(s) (`--mode target`)**: Choose **`auto`** (`--instruments auto`, GUI Auto-Detect default) when you do not know which instruments are in the song to automatically detect up to **18 instruments** via **Dual-Pass Stem + Full-Mix Fusion + Transkun Gap Recovery**, OR pick **Grand Piano Cover** / any custom subset of 18 instruments (**Grand Piano**, **Electric Piano**, **Organ / Accordion**, **Bells / Mallets**, **Acoustic/Electric Guitar**, **Electric/Synth Bass**, **Strings**, **Harp / Plucked**, **Brass**, **Sax / Reeds**, **Flute / Winds**, **Synth Lead/Pad**, **Lead Vocals**, **Choir**, **Drum Kit**) with zero-silence Full-Song Cover arrangement (pass `--no-arrange` or toggle off in GUI to extract only the original stem).
@@ -149,6 +152,10 @@ grandvirtuoso-ai song.mp3 auto_detected.mid --mode target --instruments auto --d
 grandvirtuoso-ai song.mp3 piano_cover.mid --mode target --instruments piano --arrange --device auto
 grandvirtuoso-ai electronic_song.mp3 synth_bass_drums.mid --mode target --instruments synth_lead,bass,drums --device auto
 grandvirtuoso-ai electronic_song.mp3 full_multi.mid --mode multi --device auto
+
+# Convert full song or solo non-piano instrument via MuScriptor 1.3B (inside muscriptor_venv)
+./muscriptor_venv/bin/python ai_transcriber/muscriptor_worker.py song.mp3 full_muscriptor.mid --model large --mode full
+./muscriptor_venv/bin/python ai_transcriber/muscriptor_worker.py solo_guitar.mp3 guitar.mid --model large --mode solo-instrument --instrument acoustic_guitar
 
 # Convert PDF or photo sheet music to bar-locked MIDI + editable MusicXML
 grandvirtuoso-omr sheet.pdf sheet_OMR.mid --musicxml --device auto

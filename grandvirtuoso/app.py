@@ -23,6 +23,7 @@ from .asset_manager import (  # noqa: E402
     install_recommended_pack,
     is_asset_installed,
     resolve_ai_python,
+    resolve_muscriptor_python,
     resolve_omr_python,
 )
 from .engine_bridge import (  # noqa: E402
@@ -51,6 +52,7 @@ STYLES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "styles.c
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", ".webm")
 SHEET_IMG_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
+MUSCRIPTOR_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "muscriptor_worker.py")
 SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
 OMR_WORKER = os.path.join(PROJECT_ROOT, "pdf_omr", "convert_pdf.py")
 
@@ -3027,14 +3029,15 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------------ AI Audio Transcriber
     def _open_ai_transcriber_dialog(self, initial_audio_path: Optional[str] = None) -> None:
-        if not os.path.isfile(AI_WORKER):
+        if not os.path.isfile(AI_WORKER) and not os.path.isfile(MUSCRIPTOR_WORKER):
             self._toast("AI Transcriber worker script missing")
             return
         ai_py = resolve_ai_python()
-        if not ai_py:
+        mus_py = resolve_muscriptor_python()
+        if not ai_py and not mus_py:
             dlg_missing = Adw.AlertDialog(
                 heading="AI Audio-to-MIDI Engine Not Installed Yet",
-                body="Click 'Install AI Engine' to automatically download and configure the neural transcriber (~2.2 GB, auto-detects NVIDIA GPU or CPU).",
+                body="Open Setup Manager and install MuScriptor 1.3B or the AI Audio-to-MIDI Engine (auto-detects NVIDIA GPU or CPU).",
             )
             dlg_missing.add_response("cancel", "Cancel")
             dlg_missing.add_response("install", "Open Setup Manager")
@@ -3047,7 +3050,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             return
 
         dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
-        dlg.set_content_width(540)
+        dlg.set_content_width(560)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.set_margin_top(18)
@@ -3070,18 +3073,24 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         def fetch_gpu() -> None:
             txt = "CPU Mode (Auto)"
             try:
-                out = subprocess.check_output([ai_py, AI_WORKER, "--gpu-info"], text=True, timeout=6)
-                info = json.loads(out.strip())
-                ap = info.get("auto_profile") or {}
-                if ap.get("badge_text"):
-                    txt = str(ap["badge_text"])
-                elif info.get("cuda_available") or info.get("rocm_available"):
-                    vendor = str(info.get("gpu_vendor", "GPU"))
-                    name = str(info.get("device_name", "")).replace("NVIDIA GeForce ", "")
-                    vram = info.get("vram_mb", 0)
-                    txt = f"{vendor} ({name}) • {vram} MB"
-                elif info.get("igpu_available"):
-                    txt = f"Integrated GPU • {info.get('device_name', '')}"
+                if ai_py and os.path.isfile(AI_WORKER):
+                    out = subprocess.check_output([ai_py, AI_WORKER, "--gpu-info"], text=True, timeout=6)
+                    info = json.loads(out.strip())
+                    ap = info.get("auto_profile") or {}
+                    if ap.get("badge_text"):
+                        txt = str(ap["badge_text"])
+                    elif info.get("cuda_available") or info.get("rocm_available"):
+                        vendor = str(info.get("gpu_vendor", "GPU"))
+                        name = str(info.get("device_name", "")).replace("NVIDIA GeForce ", "")
+                        vram = info.get("vram_mb", 0)
+                        txt = f"{vendor} ({name}) • {vram} MB"
+                    elif info.get("igpu_available"):
+                        txt = f"Integrated GPU • {info.get('device_name', '')}"
+                elif mus_py and os.path.isfile(MUSCRIPTOR_WORKER):
+                    out = subprocess.check_output([mus_py, MUSCRIPTOR_WORKER, "--check-auth"], text=True, timeout=6)
+                    info = json.loads(out.strip())
+                    if info.get("device_label"):
+                        txt = str(info["device_label"])
             except Exception:
                 pass
             GLib.idle_add(gpu_badge.set_text, txt)
@@ -3170,10 +3179,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         # AI Mode dropdown
         modes = [
-            ("Solo Piano — Transkun v2 Transformer (Best for Piano)", "solo"),
-            ("Full Song → Auto-Detect / Chosen Instrument(s)", "target"),
-            ("Ultra-Accurate Dual-AI Ensemble (Transkun v2 + ByteDance)", "ensemble"),
-            ("Full Song → All Instruments Ultra-Studio (Stem + YourMT3+ MoE)", "multi"),
+            ("Full Song — MuScriptor 1.3B (Next-Gen Multi-Instrument AI)", "muscriptor_full"),
+            ("Solo Piano — Transkun v2 Transformer (Best for Solo Piano)", "solo"),
+            ("Solo Other Instrument — MuScriptor 1.3B (Guitar / Violin / Sax / Any)", "muscriptor_solo"),
+            ("Full Song → Cover / Target Instrument(s) (YourMT3+ / Arranger)", "target"),
+            ("Ultra-Accurate Solo Piano Ensemble (Transkun v2 + ByteDance)", "ensemble"),
+            ("Full Song → All Instruments (HTDemucs + YourMT3+ MoE)", "multi"),
         ]
         mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
         mode_lbl.add_css_class("gv-section-label")
@@ -3181,6 +3192,120 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.append(mode_lbl)
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
+
+        # MuScriptor 1.3B Options & Gated Hugging Face Token Panel
+        muscriptor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        muscriptor_box.add_css_class("gv-track-card")
+
+        mus_size_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_size_lbl = Gtk.Label(label="MuScriptor Model Size")
+        mus_size_lbl.add_css_class("gv-slider-label")
+        mus_size_lbl.set_hexpand(True)
+        mus_size_lbl.set_halign(Gtk.Align.START)
+        mus_sizes = [
+            ("Large (1.3B — Highest Accuracy)", "large"),
+            ("Medium (300M — Balanced)", "medium"),
+            ("Small (100M — Fastest / CPU)", "small"),
+        ]
+        mus_size_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_sizes])
+        mus_size_row.append(mus_size_lbl)
+        mus_size_row.append(mus_size_dd)
+        muscriptor_box.append(mus_size_row)
+
+        solo_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        solo_inst_row.set_visible(False)
+        solo_inst_lbl = Gtk.Label(label="Solo Instrument Filter")
+        solo_inst_lbl.add_css_class("gv-slider-label")
+        solo_inst_lbl.set_hexpand(True)
+        solo_inst_lbl.set_halign(Gtk.Align.START)
+        solo_inst_specs = [
+            ("Auto-Detect Solo Instrument", "auto"),
+            ("Acoustic Guitar", "acoustic_guitar"),
+            ("Electric Guitar (Clean)", "clean_guitar"),
+            ("Electric Guitar (Distorted)", "distorted_guitar"),
+            ("Violin", "violin"),
+            ("Cello", "cello"),
+            ("Strings & Ensemble", "strings"),
+            ("Saxophone / Reeds", "reeds"),
+            ("Flute / Woodwinds", "winds"),
+            ("Trumpet / Brass", "brass"),
+            ("Electric Bass", "bass"),
+            ("Electric Piano (Rhodes / FM)", "electric_piano"),
+            ("Lead Vocals", "vocals"),
+            ("Drum Kit", "drums"),
+        ]
+        solo_inst_dd = Gtk.DropDown.new_from_strings([s[0] for s in solo_inst_specs])
+        solo_inst_row.append(solo_inst_lbl)
+        solo_inst_row.append(solo_inst_dd)
+        muscriptor_box.append(solo_inst_row)
+
+        def _check_hf_token_ready() -> bool:
+            if os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip():
+                return True
+            tok_file = os.path.expanduser("~/.cache/huggingface/token")
+            try:
+                return os.path.isfile(tok_file) and bool(open(tok_file, encoding="utf-8").read().strip())
+            except OSError:
+                return False
+
+        hf_status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hf_badge = Gtk.Label()
+        hf_badge.add_css_class("gv-stat-pill")
+        hf_badge.set_hexpand(True)
+        hf_badge.set_halign(Gtk.Align.START)
+        hf_badge.set_ellipsize(Pango.EllipsizeMode.END)
+
+        def _refresh_hf_badge() -> None:
+            if _check_hf_token_ready():
+                hf_badge.set_text("✓ Hugging Face Token Ready (CC BY-NC 4.0)")
+                hf_badge.add_css_class("gv-pedal-active")
+            else:
+                hf_badge.set_text("Gated 1.3B Model: Accept license on HF & save Read Token")
+                hf_badge.remove_css_class("gv-pedal-active")
+
+        _refresh_hf_badge()
+        def _open_hf_page(_b: Gtk.Button) -> None:
+            import webbrowser
+
+            webbrowser.open("https://huggingface.co/MuScriptor/muscriptor-large")
+
+        hf_open_btn = Gtk.Button(label="Accept License ↗")
+        hf_open_btn.add_css_class("flat")
+        hf_open_btn.set_tooltip_text("Open MuScriptor 1.3B Hugging Face model page to accept CC BY-NC 4.0 license")
+        hf_open_btn.connect("clicked", _open_hf_page)
+        hf_status_row.append(hf_badge)
+        hf_status_row.append(hf_open_btn)
+        muscriptor_box.append(hf_status_row)
+
+        hf_tok_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hf_entry = Gtk.PasswordEntry()
+        hf_entry.set_property("placeholder-text", "hf_... (Hugging Face Read Token — saved locally)")
+        hf_entry.set_show_peek_icon(True)
+        hf_entry.set_hexpand(True)
+        hf_save_btn = Gtk.Button(label="Save Token")
+
+        def _on_save_hf_token(_b: Gtk.Button) -> None:
+            tok = hf_entry.get_text().strip()
+            if not tok:
+                self._toast("Paste your Hugging Face token first (starts with hf_)")
+                return
+            cache_dir = os.path.expanduser("~/.cache/huggingface")
+            os.makedirs(cache_dir, exist_ok=True)
+            tok_path = os.path.join(cache_dir, "token")
+            with open(tok_path, "w", encoding="utf-8") as tf:
+                tf.write(tok)
+            if sys.platform != "win32":
+                os.chmod(tok_path, 0o600)
+            os.environ["HF_TOKEN"] = tok
+            hf_entry.set_text("")
+            _refresh_hf_badge()
+            self._toast("Hugging Face token saved cleanly!")
+
+        hf_save_btn.connect("clicked", _on_save_hf_token)
+        hf_tok_row.append(hf_entry)
+        hf_tok_row.append(hf_save_btn)
+        muscriptor_box.append(hf_tok_row)
+        box.append(muscriptor_box)
 
         # Target Instrument Set List panel (visible when 'target' mode is chosen; Auto-Detect ON by default)
         target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -3285,8 +3410,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         def _on_mode_changed(*_args) -> None:
             sel_mode = modes[int(mode_dd.get_selected())][1]
             target_box.set_visible(sel_mode == "target")
+            muscriptor_box.set_visible(sel_mode in ("muscriptor_full", "muscriptor_solo"))
+            solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
 
         mode_dd.connect("notify::selected", _on_mode_changed)
+        _on_mode_changed()
 
         hw_modes = [
             ("Hardware: Auto (Recommended — System Specs)", "auto"),
@@ -3358,19 +3486,75 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             clean_val = clean_modes[int(clean_dd.get_selected())][1]
             hw_val = hw_modes[int(hw_dd.get_selected())][1]
 
-            cmd = [
-                _get_ai_python(),
-                AI_WORKER,
-                audio_p,
-                out_p,
-                "--mode",
-                mode_val,
-                "--clean",
-                clean_val,
-                "--device",
-                hw_val,
-                "--json-progress",
-            ]
+            if mode_val in ("muscriptor_full", "muscriptor_solo"):
+                cur_mus_py = resolve_muscriptor_python()
+                if not cur_mus_py:
+                    dlg.close()
+                    dlg_need = Adw.AlertDialog(
+                        heading="MuScriptor 1.3B Runtime Not Installed",
+                        body="Install 'MuScriptor 1.3B Next-Gen Multi-Instrument Engine' in Setup Manager to use this pipeline.",
+                    )
+                    dlg_need.add_response("cancel", "Cancel")
+                    dlg_need.add_response("install", "Open Setup Manager")
+                    dlg_need.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+                    dlg_need.connect(
+                        "response",
+                        lambda _d, r: self._open_assets_manager_dialog() if r == "install" else None,
+                    )
+                    dlg_need.present(self)
+                    return
+                mus_model = mus_sizes[int(mus_size_dd.get_selected())][1]
+                solo_inst = solo_inst_specs[int(solo_inst_dd.get_selected())][1]
+                cmd = [
+                    cur_mus_py,
+                    MUSCRIPTOR_WORKER,
+                    audio_p,
+                    out_p,
+                    "--model",
+                    mus_model,
+                    "--mode",
+                    "full" if mode_val == "muscriptor_full" else "solo-instrument",
+                    "--instrument",
+                    solo_inst,
+                    "--clean",
+                    clean_val,
+                    "--device",
+                    hw_val,
+                    "--json-progress",
+                ]
+                typed_tok = hf_entry.get_text().strip()
+                if typed_tok:
+                    cmd.extend(["--hf-token", typed_tok])
+            else:
+                cur_ai_py = resolve_ai_python()
+                if not cur_ai_py:
+                    dlg.close()
+                    dlg_need = Adw.AlertDialog(
+                        heading="AI Audio-to-MIDI Engine Not Installed",
+                        body="Install 'AI Audio-to-MIDI Engine' in Setup Manager to run Transkun / ByteDance / YourMT3+ pipelines.",
+                    )
+                    dlg_need.add_response("cancel", "Cancel")
+                    dlg_need.add_response("install", "Open Setup Manager")
+                    dlg_need.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+                    dlg_need.connect(
+                        "response",
+                        lambda _d, r: self._open_assets_manager_dialog() if r == "install" else None,
+                    )
+                    dlg_need.present(self)
+                    return
+                cmd = [
+                    cur_ai_py,
+                    AI_WORKER,
+                    audio_p,
+                    out_p,
+                    "--mode",
+                    mode_val,
+                    "--clean",
+                    clean_val,
+                    "--device",
+                    hw_val,
+                    "--json-progress",
+                ]
             if split_sw.get_active():
                 cmd.append("--split-hands")
             else:
@@ -3458,6 +3642,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 choose_in_btn.set_sensitive(True)
                 choose_out_btn.set_sensitive(True)
                 mode_dd.set_sensitive(True)
+                hw_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)
 

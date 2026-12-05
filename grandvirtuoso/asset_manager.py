@@ -142,6 +142,15 @@ ASSET_CATALOG: List[AssetSpec] = [
         recommended=False,
     ),
     AssetSpec(
+        key="muscriptor_runtime",
+        name="MuScriptor 1.3B Next-Gen Multi-Instrument Engine (Kyutai + Mirelo)",
+        category="ai_runtime",
+        size_mb=2600,
+        license_name="CC BY-NC 4.0 (HF Token)",
+        description="Flagship 1.3B full-song & solo-instrument Audio-to-MIDI engine (isolated muscriptor_venv via uv; requires free Hugging Face license acceptance).",
+        recommended=False,
+    ),
+    AssetSpec(
         key="omr_runtime",
         name="AI PDF Sheet-to-MIDI Engine (HOMR Neural OMR + ONNX)",
         category="ai_runtime",
@@ -205,6 +214,10 @@ def user_ai_venv_dir() -> str:
     return os.path.join(get_user_data_dir(), "ai_venv")
 
 
+def user_muscriptor_venv_dir() -> str:
+    return os.path.join(get_user_data_dir(), "muscriptor_venv")
+
+
 def user_omr_venv_dir() -> str:
     return os.path.join(get_user_data_dir(), "omr_venv")
 
@@ -222,6 +235,15 @@ def _venv_python_path(venv_dir: str) -> str:
 def resolve_ai_python() -> Optional[str]:
     """Locate an installed AI venv Python interpreter in PROJECT_ROOT or per-user data dir."""
     for base in (os.path.join(PROJECT_ROOT, "ai_venv"), user_ai_venv_dir()):
+        py = _venv_python_path(base)
+        if os.path.isfile(py):
+            return py
+    return None
+
+
+def resolve_muscriptor_python() -> Optional[str]:
+    """Locate an installed MuScriptor venv Python interpreter in PROJECT_ROOT or per-user data dir."""
+    for base in (os.path.join(PROJECT_ROOT, "muscriptor_venv"), user_muscriptor_venv_dir()):
         py = _venv_python_path(base)
         if os.path.isfile(py):
             return py
@@ -314,6 +336,8 @@ def is_asset_installed(key: str) -> bool:
         return resolve_lilypond_bin() is not None
     if key == "ai_runtime":
         return resolve_ai_python() is not None
+    if key == "muscriptor_runtime":
+        return resolve_muscriptor_python() is not None
     if key == "omr_runtime":
         return resolve_omr_python() is not None
     if key == "bytedance_piano":
@@ -711,6 +735,49 @@ def _install_omr_runtime(
     return venv_py
 
 
+def _install_muscriptor_runtime(
+    progress_cb: Optional[Callable[[float, str], None]],
+    cancel_event: Optional[threading.Event],
+) -> str:
+    uv_bin = _ensure_uv_binary(progress_cb, cancel_event)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    venv_dir = user_muscriptor_venv_dir()
+    if progress_cb:
+        progress_cb(0.20, "Creating isolated Python 3.11 MuScriptor environment...")
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    _run_checked([uv_bin, "venv", "--python", "3.11", "--clear", venv_dir], "uv muscriptor venv")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    venv_py = _venv_python_path(venv_dir)
+    has_nv = _has_nvidia_gpu()
+    torch_idx = "https://download.pytorch.org/whl/cu124" if has_nv else "https://download.pytorch.org/whl/cpu"
+    hw_lbl = "NVIDIA GPU CUDA 12.4" if has_nv else "Universal CPU / Auto"
+
+    if progress_cb:
+        progress_cb(0.45, f"Installing PyTorch ({hw_lbl})...")
+    _run_checked(
+        [uv_bin, "pip", "install", "--python", venv_py, "torch", "--index-url", torch_idx],
+        "PyTorch install (MuScriptor)",
+    )
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Installation cancelled by user")
+
+    if progress_cb:
+        progress_cb(0.78, "Installing MuScriptor 1.3B Transformer + beat-this + Audio stack...")
+    _run_checked(
+        [uv_bin, "pip", "install", "--python", venv_py, "muscriptor"],
+        "MuScriptor install",
+    )
+    if progress_cb:
+        progress_cb(1.0, "MuScriptor 1.3B engine installed!")
+    return venv_py
+
+
 def install_asset(
     key: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -813,6 +880,8 @@ def install_asset(
         return _install_lilypond(progress_cb, cancel_event)
     if key == "ai_runtime":
         return _install_ai_runtime(progress_cb, cancel_event)
+    if key == "muscriptor_runtime":
+        return _install_muscriptor_runtime(progress_cb, cancel_event)
     if key == "omr_runtime":
         return _install_omr_runtime(progress_cb, cancel_event)
     if key == "bytedance_piano":
