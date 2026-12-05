@@ -17,6 +17,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 
 # Mapping from GrandVirtuoso instrument keys -> (canonical MuScriptor group(s), fallback GM program, display name)
 SOLO_INSTRUMENT_MAP: Dict[str, Tuple[List[str], int, str]] = {
@@ -91,7 +93,7 @@ def _configure_hf_token(cli_token: Optional[str]) -> None:
         os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
 
 
-def _resolve_device_and_dtype(req_device: str, model_size: str) -> Tuple[str, str, str]:
+def _resolve_device_and_dtype(req_device: str, model_size: str) -> Tuple[str, str, str, int]:
     import torch
 
     req = (req_device or "auto").strip().lower()
@@ -102,22 +104,294 @@ def _resolve_device_and_dtype(req_device: str, model_size: str) -> Tuple[str, st
         if has_cuda:
             dev_name = torch.cuda.get_device_name(0).replace("NVIDIA GeForce ", "")
             vram_mb = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))
-            return "cuda", "float16", f"NVIDIA GPU ({dev_name}) • {vram_mb} MB"
+            return "cuda", "float16", f"NVIDIA GPU ({dev_name}) • {vram_mb} MB", vram_mb
         if has_mps:
-            return "mps", "float16", "Apple Metal GPU (MPS)"
-        return "cpu", "float32", "CPU Mode"
+            return "mps", "float16", "Apple Metal GPU (MPS)", 0
+        return "cpu", "float32", "CPU Mode", 0
 
     if req in ("cuda", "rocm"):
         if has_cuda:
             dev_name = torch.cuda.get_device_name(0).replace("NVIDIA GeForce ", "")
             vram_mb = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))
-            return "cuda", "float16", f"NVIDIA GPU ({dev_name}) • {vram_mb} MB"
-        return "cpu", "float32", "CPU Fallback"
+            return "cuda", "float16", f"NVIDIA GPU ({dev_name}) • {vram_mb} MB", vram_mb
+        return "cpu", "float32", "CPU Fallback", 0
 
     if req == "mps" and has_mps:
-        return "mps", "float16", "Apple Metal GPU (MPS)"
+        return "mps", "float16", "Apple Metal GPU (MPS)", 0
 
-    return "cpu", "float32", "CPU Mode"
+    return "cpu", "float32", "CPU Mode", 0
+
+
+def _resolve_quant_mode(req_quant: str, dev: str, vram_mb: int, model_size: str) -> str:
+    """Resolve effective weight quantization mode from user selection and device VRAM."""
+    q = (req_quant or "auto").strip().lower()
+    if q in ("int8", "int4", "fp16", "fp32"):
+        if q == "fp16" and dev == "cpu":
+            return "fp32"
+        return q
+    # Smart auto selection
+    if dev == "cuda":
+        if model_size == "large":
+            if vram_mb > 0 and vram_mb <= 4608:
+                return "int4"
+            if vram_mb == 0 or vram_mb <= 10752:
+                return "int8"
+            return "fp16"
+        if model_size == "medium":
+            if vram_mb > 0 and vram_mb <= 3584:
+                return "int8"
+            return "fp16"
+        return "fp16"
+    if dev == "mps":
+        return "int8" if model_size == "large" else "fp16"
+    return "int8" if model_size == "large" else "fp32"
+
+
+def _quant_display_label(quant_mode: str) -> str:
+    return {
+        "int8": "INT8 Quantized",
+        "int4": "INT4 Quantized",
+        "fp16": "FP16 Half",
+        "fp32": "FP32 Full",
+    }.get(quant_mode, quant_mode.upper())
+
+
+def _build_quantized_classes():
+    """Define pure-PyTorch INT8 / INT4 weight-only Linear and Attention classes lazily."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from einops import rearrange
+    from muscriptor.modules.streaming import ModelState, State, StatefulModule
+
+    class Int8WeightLinear(nn.Module):
+        """Per-output-channel symmetric INT8 weight-only Linear (~4x smaller weights)."""
+
+        def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor], compute_dtype: torch.dtype):
+            super().__init__()
+            w_f32 = weight.detach().to(device="cpu", dtype=torch.float32)
+            max_abs = w_f32.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+            qweight = torch.round(w_f32 / (max_abs / 127.0)).clamp(-127, 127).to(torch.int8).contiguous()
+            self.register_buffer("qweight", qweight)
+            self.register_buffer("max_abs", max_abs.squeeze(1).to(compute_dtype).contiguous())
+            if bias is not None:
+                self.register_buffer("bias", bias.detach().to(device="cpu", dtype=compute_dtype).contiguous())
+            else:
+                self.bias = None
+
+        @classmethod
+        def from_linear(cls, linear: nn.Linear, compute_dtype: torch.dtype) -> "Int8WeightLinear":
+            return cls(linear.weight, linear.bias, compute_dtype)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x_scaled = x * (1.0 / 127.0)
+            y = F.linear(x_scaled, self.qweight.to(x.dtype))
+            y = y * self.max_abs.to(y.dtype)
+            if self.bias is not None:
+                y = y + self.bias.to(y.dtype)
+            return y
+
+    class Int4WeightLinear(nn.Module):
+        """Group-wise symmetric packed INT4 weight-only Linear (~8x smaller weights)."""
+
+        def __init__(
+            self,
+            weight: torch.Tensor,
+            bias: Optional[torch.Tensor],
+            compute_dtype: torch.dtype,
+            group_size: int = 64,
+        ):
+            super().__init__()
+            out_features, in_features = weight.shape
+            if in_features % group_size != 0:
+                raise ValueError(f"in_features={in_features} must divide group_size={group_size}")
+            self.out_features = out_features
+            self.in_features = in_features
+            self.group_size = group_size
+            self.n_groups = in_features // group_size
+
+            w_f32 = weight.detach().to(device="cpu", dtype=torch.float32).reshape(out_features, self.n_groups, group_size)
+            max_abs = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = max_abs / 7.0
+            q_vals = (torch.round(w_f32 / scale).clamp(-7, 7).to(torch.int16) + 8).to(torch.uint8)
+            q_flat = q_vals.reshape(out_features, in_features)
+            packed = ((q_flat[:, 0::2] & 0x0F) | ((q_flat[:, 1::2] & 0x0F) << 4)).contiguous()
+            self.register_buffer("qweight", packed)
+            self.register_buffer("scales", scale.squeeze(-1).to(compute_dtype).contiguous())
+            if bias is not None:
+                self.register_buffer("bias", bias.detach().to(device="cpu", dtype=compute_dtype).contiguous())
+            else:
+                self.bias = None
+
+        @classmethod
+        def from_linear(
+            cls,
+            linear: nn.Linear,
+            compute_dtype: torch.dtype,
+            group_size: int = 64,
+        ) -> nn.Module:
+            if linear.in_features % group_size != 0:
+                return Int8WeightLinear(linear.weight, linear.bias, compute_dtype)
+            return cls(linear.weight, linear.bias, compute_dtype, group_size=group_size)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            dt = x.dtype
+            lo = (self.qweight & 0x0F).to(dt) - 8.0
+            hi = (self.qweight >> 4).to(dt) - 8.0
+            w = torch.stack((lo, hi), dim=-1).reshape(self.out_features, self.n_groups, self.group_size)
+            w = (w * self.scales.to(dt).unsqueeze(-1)).reshape(self.out_features, self.in_features)
+            bias = self.bias.to(dt) if self.bias is not None else None
+            return F.linear(x, w, bias)
+
+    class QuantizedStreamingMultiheadAttention(StatefulModule):
+        """Drop-in quantized replacement for MuScriptor StreamingMultiheadAttention."""
+
+        def __init__(self, orig_attn: nn.Module, quant_mode: str, compute_dtype: torch.dtype):
+            super().__init__()
+            self.embed_dim = orig_attn.embed_dim
+            self.num_heads = orig_attn.num_heads
+            self.dim_per_head = orig_attn.dim_per_head
+            self.compute_dtype = compute_dtype
+
+            def make_q(weight: torch.Tensor, bias: Optional[torch.Tensor]) -> nn.Module:
+                if quant_mode == "int4" and (weight.shape[1] % 64 == 0):
+                    return Int4WeightLinear(weight, bias, compute_dtype, group_size=64)
+                return Int8WeightLinear(weight, bias, compute_dtype)
+
+            self.in_proj = make_q(orig_attn.in_proj_weight, getattr(orig_attn, "in_proj_bias", None))
+            self.out_proj = make_q(orig_attn.out_proj.weight, orig_attn.out_proj.bias)
+
+        def init_state(self, batch_size: int, sequence_length: int) -> State:
+            dev = self.in_proj.qweight.device
+            return {
+                "cache": torch.full(
+                    (2, batch_size, sequence_length, self.num_heads, self.dim_per_head),
+                    float("nan"),
+                    device=dev,
+                    dtype=self.compute_dtype,
+                ),
+                "offset": 0,
+            }
+
+        def increment_step(self, state: State, increment: int = 1) -> None:
+            state["offset"] = state["offset"] + increment
+
+        def _complete_kv(self, k: torch.Tensor, v: torch.Tensor, state: State | None):
+            if state is None:
+                return k, v
+            cache = state["cache"]
+            end = state["offset"]
+            t_len = k.shape[1]
+            cache[0, :, end : end + t_len] = k
+            cache[1, :, end : end + t_len] = v
+            return cache[0, :, : end + t_len], cache[1, :, : end + t_len]
+
+        def forward(
+            self,
+            query: torch.Tensor,
+            model_state: ModelState | None = None,
+        ) -> torch.Tensor:
+            state = self.get_state(model_state)
+            projected = self.in_proj(query)
+            packed = rearrange(projected, "b t (p h d) -> b t p h d", p=3, h=self.num_heads)
+            q, k, v = packed.unbind(dim=2)
+
+            k, v = self._complete_kv(k, v, state)
+            dtype = q.dtype
+
+            q_t = q.transpose(1, 2)
+            k_t = k.transpose(1, 2)
+            v_t = v.transpose(1, 2)
+
+            t_q, t_k = q_t.shape[2], k_t.shape[2]
+            if t_q == 1:
+                x = F.scaled_dot_product_attention(q_t, k_t, v_t, dropout_p=0.0)
+            elif t_q == t_k:
+                x = F.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True, dropout_p=0.0)
+            else:
+                raise NotImplementedError(
+                    f"Streaming attention with T_q={t_q} and T_k={t_k} is not supported; use T_q=1 or T_q=T_k."
+                )
+            x = x.transpose(1, 2).to(dtype)
+            x = rearrange(x, "b t h d -> b t (h d)")
+            return self.out_proj(x)
+
+    return Int8WeightLinear, Int4WeightLinear, QuantizedStreamingMultiheadAttention
+
+
+def _quantize_transformer_layers(lm_model, quant_mode: str, compute_dtype) -> None:
+    """Replace all Transformer self-attention & MLP Linear layers with INT8 or INT4 modules on CPU."""
+    Int8WeightLinear, Int4WeightLinear, QuantizedStreamingMultiheadAttention = _build_quantized_classes()
+
+    def make_lin(linear):
+        if quant_mode == "int4":
+            return Int4WeightLinear.from_linear(linear, compute_dtype, group_size=64)
+        return Int8WeightLinear.from_linear(linear, compute_dtype)
+
+    for layer in lm_model.transformer.layers:
+        layer.self_attn = QuantizedStreamingMultiheadAttention(layer.self_attn, quant_mode, compute_dtype)
+        layer.linear1 = make_lin(layer.linear1)
+        layer.linear2 = make_lin(layer.linear2)
+
+
+def _load_quantized_muscriptor_model(model_size: str, dev: str, quant_mode: str):
+    """Load MuScriptor on CPU first, quantize weights if requested, then move to target GPU/CPU."""
+    import gc
+    import torch
+    from safetensors.torch import load_file
+    from muscriptor.models.lm import TorchAutocast
+    from muscriptor.tokenizer.mt3 import MT3Tokenizer
+    from muscriptor.transcription_model import (
+        TranscriptionModel,
+        _build_model,
+        _remap_single_codebook_keys,
+        _resolve_config,
+        _resolve_source,
+        download_if_necessary,
+    )
+
+    source = _resolve_source(model_size)
+    weights_path = download_if_necessary(source)
+    cfg = _resolve_config(source, weights_path)
+
+    cpu_device = torch.device("cpu")
+    model = _build_model(cpu_device, cfg)
+    model.eval()
+
+    state_dict = load_file(weights_path, device="cpu")
+    state_dict = _remap_single_codebook_keys(state_dict)
+    model.load_state_dict(state_dict, assign=True)
+    del state_dict
+    gc.collect()
+
+    compute_dtype = torch.float16 if (dev in ("cuda", "mps") and quant_mode != "fp32") else torch.float32
+    if quant_mode in ("int8", "int4"):
+        _quantize_transformer_layers(model, quant_mode, compute_dtype)
+        gc.collect()
+
+    if compute_dtype != torch.float32:
+        # Quantized qweight tensors are int8/uint8 buffers, so .to(float16) leaves them quantized
+        # while casting scales, biases, embeddings, LayerNorms, and output head cleanly.
+        model.to(compute_dtype)
+        model.condition_provider.float()
+
+    target_device = torch.device(dev)
+    model.to(target_device)
+    model.condition_provider.device = target_device
+    for cond in model.condition_provider.conditioners.values():
+        if hasattr(cond, "device"):
+            cond.device = target_device
+
+    if target_device.type == "cuda" and compute_dtype == torch.float16:
+        model.autocast = TorchAutocast(enabled=True, device_type="cuda", dtype=torch.float16)
+    else:
+        model.autocast = TorchAutocast(enabled=False)
+
+    tokenizer = MT3Tokenizer(
+        instrument_vocabulary="MT3_FULL_PLUS",
+        max_shift_steps=1001,
+    )
+    return TranscriptionModel(model=model, tokenizer=tokenizer, device=target_device)
 
 
 def _decode_to_temp_wav(input_audio: str, tmp_dir: str) -> Tuple[str, float]:
@@ -418,6 +692,7 @@ def run_muscriptor(
     mode: str = "full",
     instrument: str = "auto",
     device: str = "auto",
+    quant: str = "auto",
     clean_level: str = "balanced",
     split_hands: bool = True,
     hf_token: Optional[str] = None,
@@ -430,12 +705,17 @@ def run_muscriptor(
 
     _configure_hf_token(hf_token)
 
+    import gc
+    import torch
     from muscriptor.events import NoteStartEvent, ProgressEvent
-    from muscriptor.transcription_model import TranscriptionModel
+    from muscriptor.utils.audio import load_audio
+    from muscriptor.utils.beats import BeatDetectionError, detect_grid
     from muscriptor.utils.download import ModelDownloadError
     from muscriptor.utils.midi import ExportOptions, resolve_grid
 
-    dev, dtype_str, dev_lbl = _resolve_device_and_dtype(device, model_size)
+    dev, _dtype_str, dev_lbl, vram_mb = _resolve_device_and_dtype(device, model_size)
+    quant_mode = _resolve_quant_mode(quant, dev, vram_mb, model_size)
+    quant_lbl = _quant_display_label(quant_mode)
 
     # Map instrument selection for solo-instrument mode
     inst_filter: Optional[List[str]] = None
@@ -450,13 +730,26 @@ def run_muscriptor(
             solo_spec = (gm_prog, disp_name)
 
     _emit(json_progress, 0.05, f"Decoding audio ({os.path.basename(input_audio)})...")
+    peak_vram_mb = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
         wav_path, dur_sec = _decode_to_temp_wav(input_audio, tmpd)
 
         size_lbl = {"large": "1.3B", "medium": "300M", "small": "100M"}.get(model_size, model_size)
-        _emit(json_progress, 0.12, f"Loading MuScriptor {size_lbl} Transformer on {dev_lbl}...")
+        _emit(json_progress, 0.08, f"Analyzing beat & tempo grid before loading {size_lbl}...")
+        wav_tensor = load_audio(wav_path, target_sr=16000)
+        beat_grid = None
         try:
-            model = TranscriptionModel.load_model(weights_path=model_size, device=dev, dtype=dtype_str)
+            beat_grid = detect_grid(wav_tensor, 16000)
+        except (BeatDetectionError, OSError, ImportError, RuntimeError) as exc:
+            print(f"Warning: {exc}; falling back to placeholder tempo", file=sys.stderr)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+
+        _emit(json_progress, 0.14, f"Loading MuScriptor {size_lbl} ({quant_lbl}) on {dev_lbl}...")
+        try:
+            model = _load_quantized_muscriptor_model(model_size=model_size, dev=dev, quant_mode=quant_mode)
         except ModelDownloadError as exc:
             raise RuntimeError(
                 f"Hugging Face authentication required for MuScriptor ({model_size}). "
@@ -465,13 +758,9 @@ def run_muscriptor(
             ) from exc
 
         try:
-            _emit(json_progress, 0.20, f"Analyzing beat & tempo grid on {dev_lbl}...")
-            wav_tensor = model._load_wav(wav_path, None)
-            beat_grid = model.detect_beat_grid_for(wav_path, "best-effort")
-
             collected_events = []
             for ev in model.transcribe(
-                wav_path,
+                (wav_tensor, 16000),
                 instruments=inst_filter,
                 prelude_forcing=True,
             ):
@@ -481,10 +770,13 @@ def run_muscriptor(
                     _emit(
                         json_progress,
                         pct,
-                        f"MuScriptor {size_lbl} transcribing ({ev.completed}/{ev.total} chunks) on {dev_lbl}...",
+                        f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({ev.completed}/{ev.total} chunks)...",
                     )
                 else:
                     collected_events.append(ev)
+
+            if torch.cuda.is_available():
+                peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 1)
 
             _emit(json_progress, 0.90, "Aligning beat grid & reconstructing audio-matched velocities...")
             onsets = [ev.start_time for ev in collected_events if isinstance(ev, NoteStartEvent)]
@@ -511,9 +803,6 @@ def run_muscriptor(
             Path(out_abs).write_bytes(final_bytes)
         finally:
             try:
-                import gc
-                import torch
-
                 if "model" in locals():
                     del model
                 gc.collect()
@@ -532,14 +821,17 @@ def run_muscriptor(
         "bpm": bpm,
         "duration_sec": round(dur_sec, 2),
         "elapsed_sec": round(elapsed, 2),
-        "device": dev_lbl,
+        "device": f"{dev_lbl} • {quant_lbl}",
+        "quant": quant_mode,
+        "peak_vram_mb": peak_vram_mb,
         "model": f"MuScriptor-{model_size}",
     }
     if json_progress:
         print(json.dumps(summary), flush=True)
     else:
+        vram_note = f", peak VRAM {peak_vram_mb} MB" if peak_vram_mb > 0 else ""
         print(
-            f"Done in {elapsed:.2f}s via MuScriptor ({size_lbl}) on {dev_lbl}: "
+            f"Done in {elapsed:.2f}s via MuScriptor ({size_lbl}, {quant_lbl}) on {dev_lbl}{vram_note}: "
             f"{total_notes} notes, {n_tracks} tracks, {bpm} BPM -> {summary['output_midi']}",
             flush=True,
         )
@@ -557,6 +849,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mode", choices=["full", "solo-instrument"], default="full")
     parser.add_argument("--instrument", default="auto", help="Solo instrument key when --mode solo-instrument")
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--quant", choices=["auto", "int8", "int4", "fp16", "fp32"], default="auto")
     parser.add_argument("--clean", choices=["off", "balanced", "strict"], default="balanced")
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
@@ -566,12 +859,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     if args.check_auth:
-        dev, _dt, dev_lbl = _resolve_device_and_dtype("auto", args.model)
+        dev, _dt, dev_lbl, vram_mb = _resolve_device_and_dtype("auto", args.model)
+        eff_q = _resolve_quant_mode(args.quant, dev, vram_mb, args.model)
         print(
             json.dumps(
                 {
                     "installed": True,
                     "cuda": dev == "cuda",
+                    "vram_mb": vram_mb,
+                    "auto_quant": eff_q,
                     "has_token": _has_hf_token(),
                     "device_label": dev_lbl,
                 }
@@ -591,6 +887,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mode=args.mode,
             instrument=args.instrument,
             device=args.device,
+            quant=args.quant,
             clean_level=args.clean,
             split_hands=args.split_hands,
             hf_token=args.hf_token,

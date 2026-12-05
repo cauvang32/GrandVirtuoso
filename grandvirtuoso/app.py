@@ -2896,6 +2896,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         stage_lbl = Gtk.Label(label="")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_xalign(0.0)
+        stage_lbl.set_wrap(True)
+        stage_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        stage_lbl.set_max_width_chars(64)
         stage_lbl.set_visible(False)
         box.append(stage_lbl)
 
@@ -3050,7 +3054,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             return
 
         dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
-        dlg.set_content_width(560)
+        dlg.set_content_width(580)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.set_margin_top(18)
@@ -3112,6 +3116,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         in_lbl.set_hexpand(True)
         in_lbl.set_halign(Gtk.Align.FILL)
         in_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        in_lbl.set_max_width_chars(42)
         choose_in_btn = Gtk.Button(label="Choose Audio...")
         in_row.append(in_lbl)
         in_row.append(choose_in_btn)
@@ -3125,6 +3130,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         out_lbl.set_hexpand(True)
         out_lbl.set_halign(Gtk.Align.START)
         out_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        out_lbl.set_max_width_chars(42)
         choose_out_btn = Gtk.Button(label="Save As...")
         out_row.append(out_lbl)
         out_row.append(choose_out_btn)
@@ -3212,6 +3218,22 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_size_row.append(mus_size_dd)
         muscriptor_box.append(mus_size_row)
 
+        mus_quant_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_quant_lbl = Gtk.Label(label="Precision / VRAM")
+        mus_quant_lbl.add_css_class("gv-slider-label")
+        mus_quant_lbl.set_hexpand(True)
+        mus_quant_lbl.set_halign(Gtk.Align.START)
+        mus_quants = [
+            ("Auto — Smart Quantization (Recommended)", "auto"),
+            ("INT8 Weight-Only (~1.8 GB VRAM • Near-Lossless)", "int8"),
+            ("INT4 Weight-Only (~1.2 GB VRAM • Ultra-Low VRAM)", "int4"),
+            ("FP16 Half Precision (~3.3 GB VRAM)", "fp16"),
+        ]
+        mus_quant_dd = Gtk.DropDown.new_from_strings([q[0] for q in mus_quants])
+        mus_quant_row.append(mus_quant_lbl)
+        mus_quant_row.append(mus_quant_dd)
+        muscriptor_box.append(mus_quant_row)
+
         solo_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         solo_inst_row.set_visible(False)
         solo_inst_lbl = Gtk.Label(label="Solo Instrument Filter")
@@ -3254,6 +3276,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         hf_badge.set_hexpand(True)
         hf_badge.set_halign(Gtk.Align.START)
         hf_badge.set_ellipsize(Pango.EllipsizeMode.END)
+        hf_badge.set_max_width_chars(38)
 
         def _refresh_hf_badge() -> None:
             if _check_hf_token_ready():
@@ -3453,6 +3476,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         stage_lbl = Gtk.Label(label="Ready (Auto Hardware)")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_xalign(0.0)
+        stage_lbl.set_wrap(True)
+        stage_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        stage_lbl.set_max_width_chars(64)
         stage_lbl.set_visible(False)
         box.append(stage_lbl)
 
@@ -3504,6 +3531,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     dlg_need.present(self)
                     return
                 mus_model = mus_sizes[int(mus_size_dd.get_selected())][1]
+                mus_quant = mus_quants[int(mus_quant_dd.get_selected())][1]
                 solo_inst = solo_inst_specs[int(solo_inst_dd.get_selected())][1]
                 cmd = [
                     cur_mus_py,
@@ -3512,6 +3540,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     out_p,
                     "--model",
                     mus_model,
+                    "--quant",
+                    mus_quant,
                     "--mode",
                     "full" if mode_val == "muscriptor_full" else "solo-instrument",
                     "--instrument",
@@ -3575,6 +3605,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             choose_out_btn.set_sensitive(False)
             mode_dd.set_sensitive(False)
             hw_dd.set_sensitive(False)
+            mus_size_dd.set_sensitive(False)
+            mus_quant_dd.set_sensitive(False)
+            solo_inst_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
             prog_bar.set_fraction(0.03)
@@ -3643,6 +3676,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 choose_out_btn.set_sensitive(True)
                 mode_dd.set_sensitive(True)
                 hw_dd.set_sensitive(True)
+                mus_size_dd.set_sensitive(True)
+                mus_quant_dd.set_sensitive(True)
+                solo_inst_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)
 
@@ -3807,6 +3843,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         stage_lbl = Gtk.Label(label="Ready")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
+        stage_lbl.set_xalign(0.0)
+        stage_lbl.set_wrap(True)
+        stage_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        stage_lbl.set_max_width_chars(64)
         stage_lbl.set_visible(False)
         box.append(stage_lbl)
 

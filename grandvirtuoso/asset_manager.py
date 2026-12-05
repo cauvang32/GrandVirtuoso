@@ -760,7 +760,7 @@ def _install_muscriptor_runtime(
     if progress_cb:
         progress_cb(0.45, f"Installing PyTorch ({hw_lbl})...")
     _run_checked(
-        [uv_bin, "pip", "install", "--python", venv_py, "torch", "--index-url", torch_idx],
+        [uv_bin, "pip", "install", "--python", venv_py, "torch", "torchaudio", "--index-url", torch_idx],
         "PyTorch install (MuScriptor)",
     )
 
