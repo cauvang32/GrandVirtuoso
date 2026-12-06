@@ -44,6 +44,13 @@ SOLO_INSTRUMENT_MAP: Dict[str, Tuple[List[str], int, str]] = {
     "harp": (["orchestral_harp"], 46, "Orchestral Harp"),
     "synth_lead": (["synth_lead"], 81, "Synth Lead"),
     "synth_pad": (["synth_pad"], 89, "Warm Synth Pad"),
+    "dan_tranh": (["orchestral_harp", "acoustic_guitar"], 107, "Dan Tranh (Zither)"),
+    "sao_truc": (["flutes"], 77, "Sao Truc (Bamboo Flute)"),
+    "dan_nhi": (["violin", "viola"], 110, "Dan Nhi (Fiddle)"),
+    "dan_nguyet": (["acoustic_guitar"], 106, "Dan Nguyet / Ty Ba (Lute)"),
+    "dan_bau": (["orchestral_harp", "violin", "synth_lead"], 104, "Dan Bau (Monochord)"),
+    "dan_tam_thap_luc": (["chromatic_percussion", "orchestral_harp"], 15, "Dan Tam Thap Luc (Dulcimer)"),
+    "trung": (["chromatic_percussion"], 12, "Dan T'rung (Bamboo Marimba)"),
     "vocals": (["voice"], 53, "Lead Vocals"),
     "drums": (["drums"], 0, "Drum Kit"),
 }
@@ -439,6 +446,250 @@ def _decode_to_temp_wav(input_audio: str, tmp_dir: str) -> Tuple[str, float]:
     return input_audio, dur
 
 
+def _apply_playability_constraints(
+    pairs: List[Tuple[int, int, int, int]],
+    prog: int,
+    is_drum: bool,
+    tick_to_sec,
+) -> List[Tuple[int, int, int, int]]:
+    """Enforce physical instrument range, guitar polyphony, bass monophony, and string legato."""
+    if is_drum or not pairs:
+        return pairs
+
+    def _clamp_pitch(p: int, lo: int, hi: int) -> int:
+        while p < lo:
+            p += 12
+        while p > hi:
+            p -= 12
+        return max(lo, min(hi, p))
+
+    # 1. Bass (GM 32..39): clamp sub-bass up to E1..G4 (MIDI 28..67) + enforce monophonic line
+    if 32 <= prog <= 39:
+        clamped = sorted(((ts, te, _clamp_pitch(p, 28, 67), v) for ts, te, p, v in pairs), key=lambda x: (x[0], x[2]))
+        mono: List[Tuple[int, int, int, int]] = []
+        i = 0
+        while i < len(clamped):
+            t0_s = tick_to_sec(clamped[i][0])
+            cluster = [clamped[i]]
+            i += 1
+            while i < len(clamped) and (tick_to_sec(clamped[i][0]) - t0_s) <= 0.035:
+                cluster.append(clamped[i])
+                i += 1
+            best = min(cluster, key=lambda x: (x[2], -x[3]))
+            mono.append(best)
+        for k in range(len(mono) - 1):
+            ts, te, p, v = mono[k]
+            next_ts = mono[k + 1][0]
+            if te > next_ts:
+                mono[k] = (ts, max(ts + 1, next_ts), p, v)
+        return mono
+
+    # 2. Guitar (GM 24..31): clamp E2..E6 (40..88) + physical chord span & polyphony cap
+    if 24 <= prog <= 31:
+        clamped = sorted(((ts, te, _clamp_pitch(p, 40, 88), v) for ts, te, p, v in pairs), key=lambda x: (x[0], x[2]))
+        is_dist = prog in (29, 30)
+        if is_dist:
+            by_p: Dict[int, List[Tuple[int, int, int, int]]] = defaultdict(list)
+            for item in clamped:
+                by_p[item[2]].append(item)
+            dedup: List[Tuple[int, int, int, int]] = []
+            for p_list in by_p.values():
+                p_list.sort(key=lambda x: x[0])
+                merged = [p_list[0]]
+                for ts2, te2, p, v2 in p_list[1:]:
+                    ts1, te1, _p, v1 = merged[-1]
+                    d1 = tick_to_sec(te1) - tick_to_sec(ts1)
+                    gap = tick_to_sec(ts2) - tick_to_sec(te1)
+                    if gap <= 0.030 and d1 < 0.055:
+                        merged[-1] = (ts1, max(te1, te2), p, max(v1, v2))
+                    else:
+                        merged.append((ts2, te2, p, v2))
+                dedup.extend(merged)
+            clamped = sorted(dedup, key=lambda x: (x[0], x[2]))
+
+        max_poly = 3 if is_dist else 4
+        max_span = 19 if is_dist else 24
+        out_g: List[Tuple[int, int, int, int]] = []
+        i = 0
+        while i < len(clamped):
+            t0_s = tick_to_sec(clamped[i][0])
+            cluster = [clamped[i]]
+            i += 1
+            while i < len(clamped) and (tick_to_sec(clamped[i][0]) - t0_s) <= 0.035:
+                cluster.append(clamped[i])
+                i += 1
+            p_min = min(x[2] for x in cluster)
+            in_span = [x for x in cluster if x[2] <= p_min + max_span]
+            if len(in_span) <= max_poly:
+                out_g.extend(in_span)
+                continue
+            if is_dist:
+                def _dist_prio(item):
+                    semi = item[2] - p_min
+                    if semi == 0:
+                        tier = 0
+                    elif semi in (7, 12, 19):
+                        tier = 1
+                    elif semi in (3, 4, 5):
+                        tier = 2
+                    else:
+                        tier = 3
+                    return (tier, -item[3], semi)
+
+                chosen = sorted(in_span, key=_dist_prio)[:max_poly]
+            else:
+                root_item = min(in_span, key=lambda x: (x[2], -x[3]))
+                top_item = max(in_span, key=lambda x: (x[2], x[3]))
+                chosen_ids = {id(root_item), id(top_item)}
+                chosen = [root_item] if id(root_item) == id(top_item) else [root_item, top_item]
+                rest = sorted((x for x in in_span if id(x) not in chosen_ids), key=lambda x: (-x[3], x[2]))
+                chosen.extend(rest[: max_poly - len(chosen)])
+            out_g.extend(chosen)
+        out_g.sort(key=lambda x: (x[0], x[2]))
+        return out_g
+
+    # 3. Strings & Synth Pads (48..51, 88..95): filter micro-ticks and merge choppy repeats into legato
+    if (48 <= prog <= 51) or (88 <= prog <= 95):
+        cleaned = [x for x in pairs if (tick_to_sec(x[1]) - tick_to_sec(x[0])) >= 0.070]
+        by_p: Dict[int, List[Tuple[int, int, int, int]]] = defaultdict(list)
+        for item in cleaned:
+            by_p[item[2]].append(item)
+        out_s: List[Tuple[int, int, int, int]] = []
+        for p_list in by_p.values():
+            p_list.sort(key=lambda x: x[0])
+            merged = [p_list[0]]
+            for ts2, te2, p, v2 in p_list[1:]:
+                ts1, te1, _p, v1 = merged[-1]
+                d1 = tick_to_sec(te1) - tick_to_sec(ts1)
+                d2 = tick_to_sec(te2) - tick_to_sec(ts2)
+                gap = tick_to_sec(ts2) - tick_to_sec(te1)
+                if 0.0 <= gap <= 0.11 and (d1 <= 0.35 or d2 <= 0.35):
+                    merged[-1] = (ts1, max(te1, te2), p, max(v1, v2))
+                else:
+                    merged.append((ts2, te2, p, v2))
+            out_s.extend(merged)
+        out_s.sort(key=lambda x: (x[0], x[2]))
+        return out_s
+
+    # 4. Piano (0..1): drop <35ms soft ghosts and cap dense >8-note onset clusters cleanly per hand
+    if prog <= 1:
+        cleaned = [x for x in pairs if not ((tick_to_sec(x[1]) - tick_to_sec(x[0])) < 0.035 and x[3] < 62)]
+        out_p: List[Tuple[int, int, int, int]] = []
+        i = 0
+        while i < len(cleaned):
+            t0_s = tick_to_sec(cleaned[i][0])
+            cluster = [cleaned[i]]
+            i += 1
+            while i < len(cleaned) and (tick_to_sec(cleaned[i][0]) - t0_s) <= 0.030:
+                cluster.append(cleaned[i])
+                i += 1
+            if len(cluster) <= 8:
+                out_p.extend(cluster)
+                continue
+            lh = [x for x in cluster if x[2] < 60]
+            rh = [x for x in cluster if x[2] >= 60]
+            if len(lh) > 4:
+                lowest = min(lh, key=lambda x: (x[2], -x[3]))
+                rest_l = sorted((x for x in lh if id(x) != id(lowest)), key=lambda x: -x[3])[:3]
+                lh = [lowest] + rest_l
+            if len(rh) > 4:
+                highest = max(rh, key=lambda x: (x[2], x[3]))
+                rest_r = sorted((x for x in rh if id(x) != id(highest)), key=lambda x: -x[3])[:3]
+                rh = [highest] + rest_r
+            out_p.extend(lh + rh)
+        out_p.sort(key=lambda x: (x[0], x[2]))
+        return out_p
+
+    return pairs
+
+
+def _apply_style_palette(
+    note_tracks: List[dict],
+    style: str,
+    tick_to_sec,
+) -> List[dict]:
+    """Remap decoded tracks for V-Pop / Vietnamese folk-pop palettes and merge duplicates cleanly."""
+    import statistics
+
+    # Drop tiny <6-note stray tracks when substantial melodic tracks exist
+    substantial = [t for t in note_tracks if not t["is_drum"] and len(t["pairs"]) >= 30]
+    if len(substantial) >= 2:
+        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 6]
+
+    st = (style or "auto").strip().lower()
+    if st not in ("vpop", "vietnamese"):
+        return note_tracks
+
+    remapped: List[dict] = []
+    for t in note_tracks:
+        if t["is_drum"]:
+            remapped.append(t)
+            continue
+        prog = int(t["program"])
+        name = str(t["name"])
+        pairs = t["pairs"]
+
+        if st == "vpop":
+            if 32 <= prog <= 39 and t.get("bass_sub_ratio", 0.0) >= 0.25:
+                prog, name = 38, "Synth Bass (808)"
+            elif (16 <= prog <= 23) or (52 <= prog <= 54):
+                prog, name = 89, "Warm Synth Pad"
+            elif prog in (61, 62, 63, 64, 65, 66, 67, 68, 69, 71):
+                # Estimate simultaneous onset density: monophonic melody -> Synth Lead, chords -> Synth Strings/Pad
+                onsets = sorted(pairs, key=lambda x: x[0])
+                clusters, cur = 0, []
+                for n in onsets:
+                    if not cur or (tick_to_sec(n[0]) - tick_to_sec(cur[0][0])) <= 0.035:
+                        cur.append(n)
+                    else:
+                        clusters += 1
+                        cur = [n]
+                if cur:
+                    clusters += 1
+                avg_poly = len(onsets) / float(max(1, clusters))
+                if avg_poly <= 1.5:
+                    prog, name = 81, "Synth Lead"
+                else:
+                    prog, name = 50, "Synth Strings / Pad"
+        elif st == "vietnamese":
+            med_p = statistics.median(x[2] for x in pairs)
+            if prog == 46:
+                prog, name = 107, "Dan Tranh (Zither)"
+            elif prog in (24, 25):
+                if med_p >= 60:
+                    prog, name = 107, "Dan Tranh (Zither)"
+                else:
+                    prog, name = 106, "Dan Nguyet / Ty Ba (Lute)"
+            elif 72 <= prog <= 79:
+                prog, name = 77, "Sao Truc (Bamboo Flute)"
+            elif prog in (40, 41):
+                prog, name = 110, "Dan Nhi (Fiddle)"
+            elif 8 <= prog <= 15:
+                prog, name = 15, "Dan Tam Thap Luc (Dulcimer)"
+            elif 16 <= prog <= 23:
+                prog, name = 89, "Warm Synth Pad"
+
+        t_new = dict(t)
+        t_new["program"] = prog
+        t_new["name"] = name
+        remapped.append(t_new)
+
+    # Merge tracks that mapped onto the same (is_drum, program, name)
+    merged_map: Dict[Tuple[bool, int, str], dict] = {}
+    ordered_keys: List[Tuple[bool, int, str]] = []
+    for t in remapped:
+        key = (t["is_drum"], -1 if t["is_drum"] else t["program"], t["name"])
+        if key not in merged_map:
+            merged_map[key] = dict(t)
+            merged_map[key]["pairs"] = list(t["pairs"])
+            ordered_keys.append(key)
+        else:
+            merged_map[key]["pairs"].extend(t["pairs"])
+    for key in ordered_keys:
+        merged_map[key]["pairs"].sort(key=lambda x: (x[0], x[2]))
+    return [merged_map[k] for k in ordered_keys]
+
+
 def _reconstruct_midi_velocities_and_polish(
     raw_midi_bytes: bytes,
     wav_tensor,
@@ -447,6 +698,8 @@ def _reconstruct_midi_velocities_and_polish(
     split_hands: bool,
     solo_spec: Optional[Tuple[int, str]] = None,
     stitch_boundaries: bool = True,
+    playability: bool = True,
+    style: str = "auto",
 ) -> Tuple[bytes, int, int, float]:
     """Add dynamic audio-driven note velocities, clean micro-glitches, and split piano hands."""
     import mido
@@ -583,6 +836,11 @@ def _reconstruct_midi_velocities_and_polish(
                 continue
             v = estimate_vel(p, s0, is_drum, prog)
             filtered_pairs.append((ts, te, p, v))
+        bass_sub_ratio = (
+            sum(1 for _ts, _te, p, _v in filtered_pairs if p < 28) / float(max(1, len(filtered_pairs)))
+            if (not is_drum and 32 <= prog <= 39 and filtered_pairs)
+            else 0.0
+        )
         if stitch_boundaries and not is_drum and len(filtered_pairs) > 1:
             by_p: Dict[int, List[Tuple[int, int, int, int]]] = defaultdict(list)
             for pair in filtered_pairs:
@@ -603,6 +861,8 @@ def _reconstruct_midi_velocities_and_polish(
                 stitched.extend(merged)
             stitched.sort(key=lambda x: (x[0], x[2]))
             filtered_pairs = stitched
+        if playability:
+            filtered_pairs = _apply_playability_constraints(filtered_pairs, prog, is_drum, tick_to_sec)
         if filtered_pairs:
             note_tracks.append(
                 {
@@ -612,8 +872,12 @@ def _reconstruct_midi_velocities_and_polish(
                     "is_drum": is_drum,
                     "pairs": filtered_pairs,
                     "other": other_msgs,
+                    "bass_sub_ratio": bass_sub_ratio,
                 }
             )
+
+    if solo_spec is None:
+        note_tracks = _apply_style_palette(note_tracks, style=style, tick_to_sec=tick_to_sec)
 
     # In Solo Instrument mode: consolidate melodic parts onto canonical solo track if requested
     if solo_spec is not None:
@@ -933,6 +1197,263 @@ def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: b
     return kept_events, dict(counts)
 
 
+def _find_ai_python(override: Optional[str] = None) -> Optional[str]:
+    """Locate the ai_venv Python interpreter carrying HTDemucs_6s."""
+    candidates: List[str] = []
+    if override and override.strip():
+        candidates.append(override.strip())
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sub = os.path.join("Scripts", "python.exe") if sys.platform == "win32" else os.path.join("bin", "python")
+    candidates.append(os.path.join(repo_root, "ai_venv", sub))
+    if sys.platform == "win32":
+        data_base = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "GrandVirtuoso")
+    else:
+        data_base = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "GrandVirtuoso")
+    candidates.append(os.path.join(data_base, "ai_venv", sub))
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def _run_6stem_separation(
+    input_audio: str,
+    tmp_dir: str,
+    device: str,
+    ai_python: Optional[str],
+) -> Optional[dict]:
+    """Run HTDemucs_6s inside ai_venv subprocess so CUDA memory is completely released afterward."""
+    ai_py = _find_ai_python(ai_python)
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stem_split_helper.py")
+    if not ai_py or not os.path.isfile(helper):
+        return None
+    stem_dir = os.path.join(tmp_dir, "stems_6s")
+    proc = subprocess.run(
+        [ai_py, helper, input_audio, stem_dir, "--device", device],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    manifest_p = os.path.join(stem_dir, "manifest.json")
+    if proc.returncode != 0 or not os.path.isfile(manifest_p):
+        err_tail = (proc.stderr or "").strip().splitlines()[-3:]
+        print(f"Warning: 6-stem separation failed; falling back to full mix ({' | '.join(err_tail)})", file=sys.stderr)
+        return None
+    try:
+        return json.loads(Path(manifest_p).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"Warning: failed reading stem manifest ({exc}); falling back to full mix", file=sys.stderr)
+        return None
+
+
+def _collect_masked(
+    model,
+    wav,
+    allowed_instruments: Optional[List[str]],
+    prompt_instruments: Optional[List[str]],
+    batch_size: int,
+    prelude: bool,
+    progress_cb=None,
+) -> list:
+    """Transcribe wav while cleanly separating ClassConditioner prompts from logit-level masks."""
+    import gc
+    import math
+    import torch
+    import torch.nn.functional as F
+    from muscriptor.events import ProgressEvent, decode_model_tokens
+    from muscriptor.tokenizer.mt3 import instrument_group_from_names
+
+    wav_dev = model._load_wav(wav, 16000)
+    total_samples = wav_dev.shape[-1]
+    seg_samples = 80000
+    num_chunks = max(1, math.ceil(total_samples / seg_samples))
+
+    inst_group = instrument_group_from_names(prompt_instruments) if prompt_instruments else None
+    forbidden_tokens = (
+        torch.tensor(model._tokenizer.forbidden_token_ids(allowed_instruments), device=model._device, dtype=torch.long)
+        if allowed_instruments
+        else None
+    )
+
+    all_conditions = []
+    seek_times: List[float] = []
+    for i in range(num_chunks):
+        chunk = wav_dev[:, i * seg_samples : (i + 1) * seg_samples]
+        if chunk.shape[-1] < seg_samples:
+            chunk = F.pad(chunk, (0, seg_samples - chunk.shape[-1]))
+        all_conditions.append(model._build_conditions(chunk, inst_group)[0])
+        seek_times.append(i * 5.0)
+
+    bs = max(1, int(batch_size))
+    while True:
+        try:
+            events = []
+            for ev in decode_model_tokens(
+                model._generate_token_stream(
+                    all_conditions,
+                    seek_times,
+                    batch_size=bs,
+                    max_gen_len=2000,
+                    use_sampling=False,
+                    temperature=1.0,
+                    cfg_coef=1.0,
+                    no_eos_is_ok=True,
+                    prelude_forcing=bool(prelude and bs == 1),
+                    beam_size=1,
+                    forbidden_tokens=forbidden_tokens,
+                ),
+                model._tokenizer._vocab,
+                model._instrument_for_program,
+                frame_rate=model._tokenizer.frame_rate,
+            ):
+                if isinstance(ev, ProgressEvent):
+                    if progress_cb:
+                        progress_cb(ev.completed, ev.total)
+                else:
+                    events.append(ev)
+            return events
+        except torch.cuda.OutOfMemoryError:
+            gc.collect()
+            torch.cuda.empty_cache()
+            if bs <= 1:
+                raise
+            bs = max(1, bs // 2)
+            print(f"[6stem] CUDA OOM -> retrying with batch_size={bs}", file=sys.stderr, flush=True)
+
+
+def _transcribe_6stems(
+    model,
+    manifest: dict,
+    speed: str,
+    json_progress: bool,
+    size_lbl: str,
+    quant_lbl: str,
+    keep_vocals: bool = False,
+) -> list:
+    """Decode each active isolated stem cleanly: single-instrument prompts on pure stems, mask-only on multi-timbre stems."""
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+    from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES
+    from muscriptor.utils.audio import load_audio
+
+    n_chunks = int(manifest.get("num_chunks", 1))
+    mix_rms = manifest.get("mix_chunk_rms", [-120.0] * n_chunks)
+    stems_meta = manifest.get("stems", {})
+    min_active = 2 if n_chunks >= 3 else 1
+
+    def _active_spans(s_name: str, min_rms: float, max_drop: float):
+        meta = stems_meta.get(s_name)
+        if not meta or not os.path.isfile(meta.get("path", "")):
+            return None, [], 0
+        c_rms = meta.get("chunk_rms", [])
+        act = [
+            k
+            for k in range(min(n_chunks, len(c_rms)))
+            if c_rms[k] >= min_rms and c_rms[k] >= (mix_rms[k] if k < len(mix_rms) else -120.0) - max_drop
+        ]
+        if len(act) < min_active:
+            print(f"[6stem] skip {s_name} (active={len(act)}/{n_chunks}, rms={meta.get('rms_dbfs')})", file=sys.stderr, flush=True)
+            return None, [], 0
+        spans: List[Tuple[int, int]] = []
+        s0 = prev = act[0]
+        for k in act[1:]:
+            if k - prev <= 2:
+                prev = k
+            else:
+                spans.append((s0, prev))
+                s0 = prev = k
+        spans.append((s0, prev))
+        return meta["path"], spans, len(act)
+
+    # Scan single-instrument stems first so `other` excludes only genuinely active stems
+    pre_routes = [
+        ("piano", ["acoustic_piano"], ["acoustic_piano", "electric_piano"], -38.0, 18.0),
+        ("guitar", None, ["acoustic_guitar", "clean_electric_guitar", "distorted_electric_guitar", "orchestral_harp"], -38.0, 18.0),
+        ("bass", ["electric_bass"], ["electric_bass"], -40.0, 20.0),
+        ("drums", ["drums"], ["drums"], -40.0, 20.0),
+    ]
+    active_names = set()
+    active_specs = []
+    total_active_chunks = 0
+
+    for s_name, prompt_insts, allowed_insts, min_rms, max_drop in pre_routes:
+        s_path, spans, act_cnt = _active_spans(s_name, min_rms, max_drop)
+        if s_path is None:
+            continue
+        active_names.add(s_name)
+        total_active_chunks += sum((b - a + 1) for a, b in spans)
+        active_specs.append((s_name, s_path, prompt_insts, allowed_insts, spans, act_cnt))
+
+    # Multi-timbre `other` stem: prompt=None so model naturally identifies synths/pads/strings/folk instruments
+    s_path, spans, act_cnt = _active_spans("other", -36.0, 18.0)
+    if s_path is not None:
+        excluded_other = {"drums", "electric_bass", "acoustic_bass", "voice"}
+        if "piano" in active_names:
+            excluded_other.add("acoustic_piano")
+        if "guitar" in active_names:
+            excluded_other.update({"acoustic_guitar", "clean_electric_guitar", "distorted_electric_guitar"})
+        other_allowed = [g for g in MT3_FULL_PLUS_GROUP_NAMES if g not in excluded_other]
+        total_active_chunks += sum((b - a + 1) for a, b in spans)
+        active_specs.append(("other", s_path, None, other_allowed, spans, act_cnt))
+
+    if keep_vocals:
+        v_path, v_spans, v_act = _active_spans("vocals", -36.0, 16.0)
+        if v_path is not None:
+            total_active_chunks += sum((b - a + 1) for a, b in v_spans)
+            active_specs.append(("vocals", v_path, ["voice"], ["voice"], v_spans, v_act))
+
+    if not active_specs or total_active_chunks <= 0:
+        return []
+
+    seg = 80000
+    all_events: list = []
+    done_chunks_global = 0
+    index_base = 0
+    use_fast = speed == "fast"
+
+    for s_name, s_path, prompt_insts, allowed_insts, spans, act_cnt in active_specs:
+        stem_wav = load_audio(s_path, target_sr=16000)
+        if stem_wav.dim() == 1:
+            stem_wav = stem_wav.unsqueeze(0)
+        stem_notes = 0
+        for a, b in spans:
+            span_wav = stem_wav[:, a * seg : (b + 1) * seg]
+            if span_wav.shape[-1] == 0:
+                continue
+            span_n = b - a + 1
+            bs = _auto_batch(4) if use_fast else 1
+            pre = not use_fast
+
+            def pcb(done, _tot, _sn=s_name, _sn_tot=span_n, _base=done_chunks_global):
+                cur = min(total_active_chunks, _base + done)
+                _emit(
+                    json_progress,
+                    0.22 + 0.66 * (cur / float(max(1, total_active_chunks))),
+                    f"MuScriptor {size_lbl} ({quant_lbl}) transcribing {_sn} stem ({cur}/{total_active_chunks} chunks)...",
+                )
+
+            pcb(0, span_n)
+            evs = _collect_masked(model, span_wav, allowed_insts, prompt_insts, bs, pre, pcb)
+            offset_sec = float(a) * 5.0
+            for ev in evs:
+                if isinstance(ev, NoteStartEvent):
+                    ev.start_time += offset_sec
+                    ev.index += index_base
+                    stem_notes += 1
+                elif isinstance(ev, NoteEndEvent):
+                    ev.end_time += offset_sec
+            all_events.extend(evs)
+            index_base += 1_000_000
+            done_chunks_global += span_n
+
+        print(
+            f"[6stem] {s_name}: active={act_cnt}/{n_chunks} chunks, spans={spans} -> {stem_notes} notes",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return all_events
+
+
 def run_muscriptor(
     input_audio: str,
     output_midi: Optional[str] = None,
@@ -947,6 +1468,10 @@ def run_muscriptor(
     json_progress: bool = False,
     recover: str = "auto",
     speed: str = "accurate",
+    stem_split: str = "auto",
+    playability: bool = True,
+    style: str = "auto",
+    ai_python: Optional[str] = None,
 ) -> dict:
     t0 = time.perf_counter()
     if not output_midi:
@@ -983,10 +1508,24 @@ def run_muscriptor(
     _emit(json_progress, 0.05, f"Decoding audio ({os.path.basename(input_audio)})...")
     peak_vram_mb = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
-        wav_path, dur_sec = _decode_to_temp_wav(input_audio, tmpd)
+        want_6stem = mode == "full" and stem_split in ("auto", "6stem")
+        manifest = None
+        used_6stem = False
+        if want_6stem and _find_ai_python(ai_python):
+            _emit(json_progress, 0.06, "Separating 6 clean stems via HTDemucs_6s (eliminating bleed)...")
+            manifest = _run_6stem_separation(input_audio, tmpd, device=device, ai_python=ai_python)
+            if manifest is not None and os.path.isfile(manifest.get("mix_path", "")):
+                used_6stem = True
+                wav_path = manifest["mix_path"]
+                dur_sec = float(manifest.get("duration_sec", 0.0))
+            elif stem_split == "6stem":
+                print("Warning: 6-stem separation unavailable; falling back to full-mix MuScriptor", file=sys.stderr)
+
+        if not used_6stem:
+            wav_path, dur_sec = _decode_to_temp_wav(input_audio, tmpd)
 
         size_lbl = {"large": "1.3B", "medium": "300M", "small": "100M"}.get(model_size, model_size)
-        _emit(json_progress, 0.08, f"Analyzing beat & tempo grid before loading {size_lbl}...")
+        _emit(json_progress, 0.10, f"Analyzing beat & tempo grid before loading {size_lbl}...")
         wav_tensor = load_audio(wav_path, target_sr=16000)
         beat_grid = None
         try:
@@ -1011,30 +1550,45 @@ def run_muscriptor(
             ) from exc
 
         try:
-            do_recover = recover == "auto" and mode == "full" and speed != "fast"
-            hi = 0.72 if do_recover else 0.88
-
-            def main_cb(done, tot):
-                _emit(
-                    json_progress,
-                    0.24 + (hi - 0.24) * done / float(max(1, tot)),
-                    f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({done}/{tot} chunks)...",
+            collected_events = []
+            if used_6stem and manifest is not None:
+                collected_events = _transcribe_6stems(
+                    model,
+                    manifest,
+                    speed=speed,
+                    json_progress=json_progress,
+                    size_lbl=size_lbl,
+                    quant_lbl=quant_lbl,
                 )
+                if not collected_events:
+                    print("Warning: 6-stem decode returned 0 notes; falling back to full mix", file=sys.stderr)
+                    used_6stem = False
 
-            if speed == "fast":
-                collected_events = _collect(model, wav_tensor, inst_filter, _auto_batch(4), False, main_cb)
-            else:
-                collected_events = _collect(model, wav_tensor, inst_filter, 1, True, main_cb)
+            if not used_6stem:
+                do_recover = recover == "auto" and mode == "full" and speed != "fast"
+                hi = 0.72 if do_recover else 0.88
 
-            if do_recover:
-                try:
-                    extra, recovered = _recover_missed_instruments(
-                        model, wav_tensor, collected_events, json_progress, size_lbl
+                def main_cb(done, tot):
+                    _emit(
+                        json_progress,
+                        0.24 + (hi - 0.24) * done / float(max(1, tot)),
+                        f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({done}/{tot} chunks)...",
                     )
-                    collected_events.extend(extra)
-                except Exception as exc:  # recovery must never fail the job
-                    print(f"Warning: instrument recovery skipped: {exc}", file=sys.stderr, flush=True)
-                    recovered = {}
+
+                if speed == "fast":
+                    collected_events = _collect(model, wav_tensor, inst_filter, _auto_batch(4), False, main_cb)
+                else:
+                    collected_events = _collect(model, wav_tensor, inst_filter, 1, True, main_cb)
+
+                if do_recover:
+                    try:
+                        extra, recovered = _recover_missed_instruments(
+                            model, wav_tensor, collected_events, json_progress, size_lbl
+                        )
+                        collected_events.extend(extra)
+                    except Exception as exc:  # recovery must never fail the job
+                        print(f"Warning: instrument recovery skipped: {exc}", file=sys.stderr, flush=True)
+                        recovered = {}
 
             if torch.cuda.is_available():
                 peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 1)
@@ -1056,6 +1610,8 @@ def run_muscriptor(
                 split_hands=split_hands,
                 solo_spec=solo_spec,
                 stitch_boundaries=(speed == "fast"),
+                playability=playability,
+                style=style,
             )
             if bpm <= 20.0:
                 bpm = parsed_bpm
@@ -1087,6 +1643,9 @@ def run_muscriptor(
         "quant": quant_mode,
         "peak_vram_mb": peak_vram_mb,
         "recovered": recovered,
+        "stem_split": "6stem" if used_6stem else "off",
+        "playability": bool(playability),
+        "style": style,
         "speed": speed,
         "model": f"MuScriptor-{model_size}",
     }
@@ -1116,6 +1675,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--quant", choices=["auto", "int8", "int4", "fp16", "fp32"], default="auto")
     parser.add_argument("--recover", choices=["auto", "off"], default="auto")
     parser.add_argument("--speed", choices=["accurate", "fast"], default="accurate")
+    parser.add_argument("--stem-split", choices=["auto", "6stem", "off"], default="auto")
+    parser.add_argument("--playability", choices=["on", "off"], default="on")
+    parser.add_argument("--style", choices=["auto", "vpop", "vietnamese", "standard"], default="auto")
+    parser.add_argument("--ai-python", default=None, help="Optional path to ai_venv Python for 6-stem isolation")
     parser.add_argument("--clean", choices=["off", "balanced", "strict"], default="balanced")
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
@@ -1156,6 +1719,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             quant=args.quant,
             recover=args.recover,
             speed=args.speed,
+            stem_split=args.stem_split,
+            playability=(args.playability == "on"),
+            style=args.style,
+            ai_python=args.ai_python,
             clean_level=args.clean,
             split_hands=args.split_hands,
             hf_token=args.hf_token,

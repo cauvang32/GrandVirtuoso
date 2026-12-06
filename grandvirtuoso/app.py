@@ -3236,6 +3236,37 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_quant_row.append(mus_quant_dd)
         muscriptor_box.append(mus_quant_row)
 
+        mus_stem_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_stem_lbl = Gtk.Label(label="Stem Separation")
+        mus_stem_lbl.add_css_class("gv-slider-label")
+        mus_stem_lbl.set_halign(Gtk.Align.START)
+        mus_stem_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        mus_stems = [
+            ("6-Stem Isolation (HTDemucs_6s — Cleanest Instruments, Recommended)", "6stem"),
+            ("Off — Direct Full Mix (+ Smart Recovery)", "off"),
+        ]
+        mus_stem_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_stems])
+        mus_stem_dd.set_hexpand(True)
+        mus_stem_row.append(mus_stem_lbl)
+        mus_stem_row.append(mus_stem_dd)
+        muscriptor_box.append(mus_stem_row)
+
+        mus_style_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_style_lbl = Gtk.Label(label="Genre / Palette")
+        mus_style_lbl.add_css_class("gv-slider-label")
+        mus_style_lbl.set_halign(Gtk.Align.START)
+        mus_style_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        mus_styles = [
+            ("Auto / Standard (Multi-Instrument)", "auto"),
+            ("V-Pop / Electronic (Synth Pad, Lead, 808 Bass)", "vpop"),
+            ("Vietnamese Folk-Pop (Đàn Tranh, Sáo Trúc, Đàn Nhị + Synth)", "vietnamese"),
+        ]
+        mus_style_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_styles])
+        mus_style_dd.set_hexpand(True)
+        mus_style_row.append(mus_style_lbl)
+        mus_style_row.append(mus_style_dd)
+        muscriptor_box.append(mus_style_row)
+
         mus_recover_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         mus_recover_lbl = Gtk.Label(label="Missed-Instrument Recovery")
         mus_recover_lbl.add_css_class("gv-slider-label")
@@ -3266,6 +3297,17 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_speed_row.append(mus_speed_dd)
         muscriptor_box.append(mus_speed_row)
 
+        mus_play_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mus_play_lbl = Gtk.Label(label="Playability & Bass Filter (E1–G4, Guitar 3–4 notes, Legato Strings)")
+        mus_play_lbl.add_css_class("gv-slider-label")
+        mus_play_lbl.set_hexpand(True)
+        mus_play_lbl.set_halign(Gtk.Align.START)
+        mus_play_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        mus_play_sw = Gtk.Switch(active=True)
+        mus_play_row.append(mus_play_lbl)
+        mus_play_row.append(mus_play_sw)
+        muscriptor_box.append(mus_play_row)
+
         solo_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         solo_inst_row.set_visible(False)
         solo_inst_lbl = Gtk.Label(label="Solo Instrument Filter")
@@ -3285,6 +3327,16 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Trumpet / Brass", "brass"),
             ("Electric Bass", "bass"),
             ("Electric Piano (Rhodes / FM)", "electric_piano"),
+            ("Synth Lead (V-Pop / EDM)", "synth_lead"),
+            ("Synth Pad (Atmosphere)", "synth_pad"),
+            ("Synth Bass (808)", "synth_bass"),
+            ("Đàn Tranh (Zither)", "dan_tranh"),
+            ("Sáo Trúc (Bamboo Flute)", "sao_truc"),
+            ("Đàn Nhị (Fiddle)", "dan_nhi"),
+            ("Đàn Nguyệt / Tỳ Bà (Lute)", "dan_nguyet"),
+            ("Đàn Bầu (Monochord)", "dan_bau"),
+            ("Đàn Tam Thập Lục (Dulcimer)", "dan_tam_thap_luc"),
+            ("Đàn T'rưng (Bamboo Xylophone)", "trung"),
             ("Lead Vocals", "vocals"),
             ("Drum Kit", "drums"),
         ]
@@ -3464,12 +3516,17 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         def _on_mode_changed(*_args) -> None:
             sel_mode = modes[int(mode_dd.get_selected())][1]
+            sel_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
             target_box.set_visible(sel_mode == "target")
             muscriptor_box.set_visible(sel_mode in ("muscriptor_full", "muscriptor_solo"))
-            mus_recover_row.set_visible(sel_mode == "muscriptor_full")
+            mus_stem_row.set_visible(sel_mode == "muscriptor_full")
+            mus_style_row.set_visible(sel_mode == "muscriptor_full")
+            mus_play_row.set_visible(sel_mode == "muscriptor_full")
+            mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem == "off")
             solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
 
         mode_dd.connect("notify::selected", _on_mode_changed)
+        mus_stem_dd.connect("notify::selected", _on_mode_changed)
         _on_mode_changed()
 
         hw_modes = [
@@ -3565,8 +3622,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     return
                 mus_model = mus_sizes[int(mus_size_dd.get_selected())][1]
                 mus_quant = mus_quants[int(mus_quant_dd.get_selected())][1]
+                mus_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
+                mus_style = mus_styles[int(mus_style_dd.get_selected())][1]
                 mus_recover = mus_recovers[int(mus_recover_dd.get_selected())][1]
                 mus_speed = mus_speeds[int(mus_speed_dd.get_selected())][1]
+                mus_play = "on" if mus_play_sw.get_active() else "off"
                 solo_inst = solo_inst_specs[int(solo_inst_dd.get_selected())][1]
                 cmd = [
                     cur_mus_py,
@@ -3577,6 +3637,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     mus_model,
                     "--quant",
                     mus_quant,
+                    "--stem-split",
+                    mus_stem,
+                    "--style",
+                    mus_style,
+                    "--playability",
+                    mus_play,
                     "--recover",
                     mus_recover,
                     "--speed",
@@ -3591,6 +3657,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     hw_val,
                     "--json-progress",
                 ]
+                cur_ai_for_stem = resolve_ai_python()
+                if cur_ai_for_stem:
+                    cmd.extend(["--ai-python", cur_ai_for_stem])
                 typed_tok = hf_entry.get_text().strip()
                 if typed_tok:
                     cmd.extend(["--hf-token", typed_tok])
@@ -3646,8 +3715,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             hw_dd.set_sensitive(False)
             mus_size_dd.set_sensitive(False)
             mus_quant_dd.set_sensitive(False)
+            mus_stem_dd.set_sensitive(False)
+            mus_style_dd.set_sensitive(False)
             mus_recover_dd.set_sensitive(False)
             mus_speed_dd.set_sensitive(False)
+            mus_play_sw.set_sensitive(False)
             solo_inst_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
@@ -3719,8 +3791,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 hw_dd.set_sensitive(True)
                 mus_size_dd.set_sensitive(True)
                 mus_quant_dd.set_sensitive(True)
+                mus_stem_dd.set_sensitive(True)
+                mus_style_dd.set_sensitive(True)
                 mus_recover_dd.set_sensitive(True)
                 mus_speed_dd.set_sensitive(True)
+                mus_play_sw.set_sensitive(True)
                 solo_inst_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)
