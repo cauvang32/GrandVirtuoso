@@ -3242,8 +3242,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_stem_lbl.set_halign(Gtk.Align.START)
         mus_stem_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         mus_stems = [
-            ("6-Stem Isolation (HTDemucs_6s — Cleanest Instruments, Recommended)", "6stem"),
-            ("Off — Direct Full Mix (+ Smart Recovery)", "off"),
+            ("Clean Instrumental — Remove Vocals Only (Recommended, Coherent Mix)", "auto"),
+            ("Off — Direct Raw Audio (Best for Pure Instrumental / Solo)", "off"),
+            ("6-Stem Split — Separate Stems (Experimental)", "6stem"),
         ]
         mus_stem_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_stems])
         mus_stem_dd.set_hexpand(True)
@@ -3257,9 +3258,17 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_style_lbl.set_halign(Gtk.Align.START)
         mus_style_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         mus_styles = [
-            ("Auto / Standard (Multi-Instrument)", "auto"),
-            ("V-Pop / Electronic (Synth Pad, Lead, 808 Bass)", "vpop"),
+            ("Auto — Natural Multi-Instrument (Recommended)", "auto"),
+            ("Pop / V-Pop / K-Pop / Electronic (Synth Pad, Lead, 808)", "vpop"),
+            ("EDM / Synthwave / House (Polysynth, Saw Lead, 808)", "edm"),
+            ("Anime OST / J-Rock / Game BGM (Piano, Rock Guitar, Strings)", "anime"),
+            ("Rock / Metal / Band (Distorted & Clean Guitar, Pick Bass)", "rock"),
+            ("Orchestra / Cinematic / Classical (Strings, Brass, Winds, Harp)", "orchestra"),
+            ("Jazz / Lo-Fi / R&B / Soul (Rhodes EP, Upright Bass, Sax)", "jazz"),
+            ("Acoustic / Ballad / Indie Folk (Steel Guitar, Piano, Cello)", "acoustic"),
             ("Vietnamese Folk-Pop (Đàn Tranh, Sáo Trúc, Đàn Nhị + Synth)", "vietnamese"),
+            ("East-Asian Traditional (Koto / Guzheng, Erhu, Shamisen, Dizi)", "east_asian"),
+            ("Chiptune / 8-Bit Retro Game (Square, Saw, Synth Bass)", "chiptune"),
         ]
         mus_style_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_styles])
         mus_style_dd.set_hexpand(True)
@@ -3522,7 +3531,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_stem_row.set_visible(sel_mode == "muscriptor_full")
             mus_style_row.set_visible(sel_mode == "muscriptor_full")
             mus_play_row.set_visible(sel_mode == "muscriptor_full")
-            mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem == "off")
+            mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem != "6stem")
             solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
 
         mode_dd.connect("notify::selected", _on_mode_changed)

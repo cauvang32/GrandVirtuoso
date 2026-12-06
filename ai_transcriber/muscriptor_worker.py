@@ -603,22 +603,54 @@ def _apply_playability_constraints(
     return pairs
 
 
+STYLE_CHOICES = (
+    "auto",
+    "vpop",
+    "edm",
+    "anime",
+    "rock",
+    "orchestra",
+    "jazz",
+    "acoustic",
+    "vietnamese",
+    "east_asian",
+    "chiptune",
+    "standard",
+)
+
+
 def _apply_style_palette(
     note_tracks: List[dict],
     style: str,
     tick_to_sec,
 ) -> List[dict]:
-    """Remap decoded tracks for V-Pop / Vietnamese folk-pop palettes and merge duplicates cleanly."""
+    """Remap decoded tracks across 11 universal genres + auto 808 sub-bass detection."""
     import statistics
 
-    # Drop tiny <6-note stray tracks when substantial melodic tracks exist
-    substantial = [t for t in note_tracks if not t["is_drum"] and len(t["pairs"]) >= 30]
-    if len(substantial) >= 2:
+    # Drop tiny stray tracks: <6 notes normally, or <15 notes when >=6 melodic tracks exist
+    mel_tracks = [t for t in note_tracks if not t["is_drum"]]
+    substantial = [t for t in mel_tracks if len(t["pairs"]) >= 30]
+    if len(mel_tracks) >= 6:
+        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 15]
+    elif len(substantial) >= 2:
         note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 6]
 
     st = (style or "auto").strip().lower()
-    if st not in ("vpop", "vietnamese"):
-        return note_tracks
+    if st not in STYLE_CHOICES:
+        st = "auto"
+
+    def _avg_poly(pairs_list) -> float:
+        onsets = sorted(pairs_list, key=lambda x: x[0])
+        clusters, cur = 0, []
+        for n in onsets:
+            if not cur or (tick_to_sec(n[0]) - tick_to_sec(cur[0][0])) <= 0.035:
+                cur.append(n)
+            else:
+                clusters += 1
+                cur = [n]
+        if cur:
+            clusters += 1
+        return len(onsets) / float(max(1, clusters))
 
     remapped: List[dict] = []
     for t in note_tracks:
@@ -628,38 +660,88 @@ def _apply_style_palette(
         prog = int(t["program"])
         name = str(t["name"])
         pairs = t["pairs"]
+        med_p = statistics.median(x[2] for x in pairs)
+        sub_ratio = float(t.get("bass_sub_ratio", 0.0))
 
-        if st == "vpop":
-            if 32 <= prog <= 39 and t.get("bass_sub_ratio", 0.0) >= 0.25:
+        if st in ("auto", "standard"):
+            if 32 <= prog <= 39 and sub_ratio >= 0.30:
+                prog, name = 38, "Synth Bass (808)"
+        elif st == "vpop":
+            if 32 <= prog <= 39 and sub_ratio >= 0.25:
                 prog, name = 38, "Synth Bass (808)"
             elif (16 <= prog <= 23) or (52 <= prog <= 54):
                 prog, name = 89, "Warm Synth Pad"
             elif prog in (61, 62, 63, 64, 65, 66, 67, 68, 69, 71):
-                # Estimate simultaneous onset density: monophonic melody -> Synth Lead, chords -> Synth Strings/Pad
-                onsets = sorted(pairs, key=lambda x: x[0])
-                clusters, cur = 0, []
-                for n in onsets:
-                    if not cur or (tick_to_sec(n[0]) - tick_to_sec(cur[0][0])) <= 0.035:
-                        cur.append(n)
-                    else:
-                        clusters += 1
-                        cur = [n]
-                if cur:
-                    clusters += 1
-                avg_poly = len(onsets) / float(max(1, clusters))
-                if avg_poly <= 1.5:
+                if _avg_poly(pairs) <= 1.5:
                     prog, name = 81, "Synth Lead"
                 else:
                     prog, name = 50, "Synth Strings / Pad"
+        elif st == "edm":
+            if 32 <= prog <= 39:
+                prog, name = 38, "Synth Bass 1"
+            elif (16 <= prog <= 23) or (52 <= prog <= 54) or prog in (48, 49, 50, 51, 88, 89, 90, 91, 92, 93, 94, 95):
+                if prog in (48, 49, 50, 51) and med_p >= 64:
+                    prog, name = 50, "Synth Strings 1"
+                else:
+                    prog, name = 90, "Polysynth Pad"
+            elif prog in (24, 25, 46):
+                prog, name = 98, "Crystal Synth Pluck"
+            elif prog in (56, 57, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 71, 72, 73, 80, 81):
+                prog, name = 81, "Sawtooth Lead"
+            elif 2 <= prog <= 5:
+                prog, name = 5, "FM Electric Piano"
+        elif st == "anime":
+            if (16 <= prog <= 23) or (52 <= prog <= 54):
+                prog, name = 48, "String Ensemble"
+            elif 88 <= prog <= 95:
+                prog, name = 50, "Synth Strings"
+        elif st == "rock":
+            if 32 <= prog <= 39:
+                prog, name = 34, "Electric Bass (Pick)"
+            elif 16 <= prog <= 23:
+                prog, name = 18, "Rock Organ"
+            elif prog in (56, 57, 60, 61, 64, 65, 66, 67, 80, 81) and _avg_poly(pairs) <= 2.0:
+                prog, name = 29, "Overdriven Guitar"
+            elif (52 <= prog <= 54) or (88 <= prog <= 95):
+                prog, name = 48, "String Ensemble"
+        elif st == "orchestra":
+            if prog in (50, 51):
+                prog, name = 48, "String Ensemble 1"
+            elif 88 <= prog <= 95:
+                prog, name = 49, "String Ensemble 2"
+            elif 80 <= prog <= 87:
+                prog, name = (40, "Violin") if med_p >= 60 else (60, "French Horn")
+            elif 32 <= prog <= 39:
+                prog, name = 43, "Contrabass"
+            elif 2 <= prog <= 5:
+                prog, name = 46, "Orchestral Harp"
+            elif prog in (29, 30, 31):
+                prog, name = 61, "Brass Section"
+        elif st == "jazz":
+            if 16 <= prog <= 23:
+                prog, name = 4, "Electric Piano (Rhodes)"
+            elif 32 <= prog <= 39:
+                prog, name = 32, "Acoustic Upright Bass"
+            elif prog in (24, 25, 26, 27, 28):
+                prog, name = 26, "Jazz Electric Guitar"
+            elif 80 <= prog <= 87:
+                prog, name = (65, "Alto Sax") if med_p >= 60 else (66, "Tenor Sax")
+            elif prog in (48, 49, 50, 51, 52, 53, 54, 88, 90, 91):
+                prog, name = 89, "Warm Synth Pad"
+        elif st == "acoustic":
+            if 24 <= prog <= 31:
+                prog, name = 25, "Acoustic Steel Guitar"
+            elif (16 <= prog <= 23) or prog in (50, 51, 52, 53, 54, 88, 89, 90, 91, 92, 93, 94, 95):
+                prog, name = (48, "String Ensemble") if med_p >= 55 else (42, "Cello")
+            elif 32 <= prog <= 39:
+                prog, name = 32, "Acoustic Bass"
+            elif 80 <= prog <= 87:
+                prog, name = 73, "Flute"
         elif st == "vietnamese":
-            med_p = statistics.median(x[2] for x in pairs)
             if prog == 46:
                 prog, name = 107, "Dan Tranh (Zither)"
             elif prog in (24, 25):
-                if med_p >= 60:
-                    prog, name = 107, "Dan Tranh (Zither)"
-                else:
-                    prog, name = 106, "Dan Nguyet / Ty Ba (Lute)"
+                prog, name = (107, "Dan Tranh (Zither)") if med_p >= 60 else (106, "Dan Nguyet / Ty Ba (Lute)")
             elif 72 <= prog <= 79:
                 prog, name = 77, "Sao Truc (Bamboo Flute)"
             elif prog in (40, 41):
@@ -668,6 +750,30 @@ def _apply_style_palette(
                 prog, name = 15, "Dan Tam Thap Luc (Dulcimer)"
             elif 16 <= prog <= 23:
                 prog, name = 89, "Warm Synth Pad"
+        elif st == "east_asian":
+            if prog == 46:
+                prog, name = 107, "Koto / Guzheng"
+            elif prog in (24, 25):
+                prog, name = (107, "Koto / Guzheng") if med_p >= 60 else (106, "Shamisen / Pipa")
+            elif 72 <= prog <= 79:
+                prog, name = 77, "Shakuhachi / Dizi"
+            elif prog in (40, 41):
+                prog, name = 110, "Erhu / Fiddle"
+            elif 8 <= prog <= 15:
+                prog, name = 15, "Yangqin / Dulcimer"
+            elif prog in (68, 69, 70, 71):
+                prog, name = 111, "Suona / Shanai"
+            elif 16 <= prog <= 23:
+                prog, name = 89, "Warm Synth Pad"
+        elif st == "chiptune":
+            if (0 <= prog <= 5) or (24 <= prog <= 31) or (40 <= prog <= 46) or (72 <= prog <= 87):
+                prog, name = (81, "Sawtooth Lead (8-Bit)") if med_p >= 68 else (80, "Square Lead (8-Bit)")
+            elif (16 <= prog <= 23) or (48 <= prog <= 63) or (88 <= prog <= 95):
+                prog, name = 90, "Polysynth Pad"
+            elif 32 <= prog <= 39:
+                prog, name = 39, "Synth Bass 2 (8-Bit)"
+            elif 8 <= prog <= 15:
+                prog, name = 9, "Glockenspiel (Chiptune Bell)"
 
         t_new = dict(t)
         t_new["program"] = prog
@@ -687,7 +793,55 @@ def _apply_style_palette(
             merged_map[key]["pairs"].extend(t["pairs"])
     for key in ordered_keys:
         merged_map[key]["pairs"].sort(key=lambda x: (x[0], x[2]))
-    return [merged_map[k] for k in ordered_keys]
+    merged_res = [merged_map[k] for k in ordered_keys]
+    if len([t for t in merged_res if not t["is_drum"]]) > 10:
+        drums_t = [t for t in merged_res if t["is_drum"]]
+        mel_sorted = sorted((t for t in merged_res if not t["is_drum"]), key=lambda x: len(x["pairs"]), reverse=True)[:10]
+        return mel_sorted + drums_t
+    return merged_res
+
+
+def _deduplicate_cross_track(note_tracks: List[dict], tick_to_sec, tol: float = 0.045) -> List[dict]:
+    """Remove identical-pitch simultaneous duplicates across tracks, keeping the strongest velocity."""
+    entries = []
+    for ti, t in enumerate(note_tracks):
+        if t["is_drum"]:
+            continue
+        for ni, (ts, te, p, vel) in enumerate(t["pairs"]):
+            entries.append((tick_to_sec(ts), p, vel, ti, ni))
+    entries.sort(key=lambda x: (x[0], x[1]))
+    drop: Dict[int, set] = defaultdict(set)
+    # Cluster by same pitch within +/- tol seconds across distinct tracks
+    by_p: Dict[int, list] = defaultdict(list)
+    for t_s, p, vel, ti, ni in entries:
+        by_p[p].append((t_s, vel, ti, ni))
+    for p, lst in by_p.items():
+        i = 0
+        while i < len(lst):
+            t0 = lst[i][0]
+            group = [lst[i]]
+            j = i + 1
+            while j < len(lst) and (lst[j][0] - t0) <= tol:
+                group.append(lst[j])
+                j += 1
+            if len({g[2] for g in group}) > 1:
+                best = max(group, key=lambda g: (g[1], -g[2]))
+                for g in group:
+                    if g[2] != best[2]:
+                        drop[g[2]].add(g[3])
+            i = j
+    out = []
+    for ti, t in enumerate(note_tracks):
+        if t["is_drum"] or not drop.get(ti):
+            out.append(t)
+        else:
+            dset = drop[ti]
+            kept = [pair for ni, pair in enumerate(t["pairs"]) if ni not in dset]
+            if kept:
+                nt = dict(t)
+                nt["pairs"] = kept
+                out.append(nt)
+    return out
 
 
 def _reconstruct_midi_velocities_and_polish(
@@ -700,6 +854,7 @@ def _reconstruct_midi_velocities_and_polish(
     stitch_boundaries: bool = True,
     playability: bool = True,
     style: str = "auto",
+    dedup_cross_track: bool = False,
 ) -> Tuple[bytes, int, int, float]:
     """Add dynamic audio-driven note velocities, clean micro-glitches, and split piano hands."""
     import mido
@@ -720,16 +875,17 @@ def _reconstruct_midi_velocities_and_polish(
     tempo_changes.sort(key=lambda x: x[0])
     initial_bpm = round(60_000_000.0 / max(1, tempo_changes[0][1]), 1)
 
-    # Precompute STFT magnitude on 16k mono audio using PyTorch (zero librosa needed)
+    # Precompute window-normalized STFT magnitude so 0 dBFS = full-scale amplitude
     mono_t = wav_tensor.detach().cpu().float().reshape(-1)
     n_fft = 2048
     hop = 256
     win = torch.hann_window(n_fft)
+    win_norm = max(1.0, float(win.sum().item()) * 0.5)
     if mono_t.numel() >= n_fft:
         stft = torch.stft(mono_t, n_fft=n_fft, hop_length=hop, window=win, return_complex=True)
-        mag = torch.abs(stft).numpy()
+        mag = torch.abs(stft).numpy() / win_norm
     else:
-        mag = np.ones((n_fft // 2 + 1, 1), dtype=np.float32)
+        mag = np.ones((n_fft // 2 + 1, 1), dtype=np.float32) * 0.05
 
     hz_per_bin = float(sr) / float(n_fft)
     n_bins, n_frames = mag.shape
@@ -756,7 +912,7 @@ def _reconstruct_midi_velocities_and_polish(
         st, ss, us = segs[i]
         return ss + ((tk - st) / ppq) * (us / 1_000_000.0)
 
-    def estimate_vel(pitch: int, start_sec: float, is_drum: bool, prog: int) -> int:
+    def measure_db(pitch: int, start_sec: float, is_drum: bool) -> float:
         f0 = max(0, min(n_frames - 1, int(round(start_sec * fps))))
         f1 = max(f0 + 1, min(n_frames, int(math.ceil((start_sec + (0.045 if is_drum else 0.080)) * fps))))
         if is_drum:
@@ -764,28 +920,18 @@ def _reconstruct_midi_velocities_and_polish(
             b0 = max(1, min(n_bins - 1, int(lo_hz / hz_per_bin)))
             b1 = max(b0 + 1, min(n_bins, int(hi_hz / hz_per_bin) + 1))
             energy = float(np.max(mag[b0:b1, f0:f1]))
-            db = 20.0 * math.log10(max(1e-6, energy))
-            lo_v, hi_v = 56, 120
-        else:
-            f0_hz = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
-            tot_e = 0.0
-            for mult, w in ((1.0, 1.0), (2.0, 0.65), (3.0, 0.35)):
-                hz = f0_hz * mult
-                if hz >= 0.48 * sr:
-                    continue
-                kb = int(round(hz / hz_per_bin))
-                b0 = max(1, min(n_bins - 1, kb - 1))
-                b1 = max(b0 + 1, min(n_bins, kb + 2))
-                tot_e += w * float(np.mean(np.max(mag[b0:b1, f0:f1], axis=0)))
-            db = 20.0 * math.log10(max(1e-6, tot_e))
-            if 32 <= prog <= 39:
-                lo_v, hi_v = 64, 108
-            elif (16 <= prog <= 23) or (40 <= prog <= 55) or (88 <= prog <= 95):
-                lo_v, hi_v = 48, 92
-            else:
-                lo_v, hi_v = 52, 114
-        norm = max(0.0, min(1.0, (db + 34.0) / 36.0))
-        return max(1, min(127, int(round(lo_v + norm * (hi_v - lo_v)))))
+            return 20.0 * math.log10(max(1e-7, energy))
+        f0_hz = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        tot_e = 0.0
+        for mult, w in ((1.0, 1.0), (2.0, 0.65), (3.0, 0.35)):
+            hz = f0_hz * mult
+            if hz >= 0.48 * sr:
+                continue
+            kb = int(round(hz / hz_per_bin))
+            b0 = max(1, min(n_bins - 1, kb - 1))
+            b1 = max(b0 + 1, min(n_bins, kb + 2))
+            tot_e += w * float(np.mean(np.max(mag[b0:b1, f0:f1], axis=0)))
+        return 20.0 * math.log10(max(1e-7, tot_e))
 
     min_dur_sec = 0.020 if clean_level == "off" else (0.030 if clean_level == "balanced" else 0.045)
 
@@ -834,8 +980,8 @@ def _reconstruct_midi_velocities_and_polish(
             s1 = tick_to_sec(te)
             if not is_drum and (s1 - s0) < min_dur_sec:
                 continue
-            v = estimate_vel(p, s0, is_drum, prog)
-            filtered_pairs.append((ts, te, p, v))
+            db_val = measure_db(p, s0, is_drum)
+            filtered_pairs.append((ts, te, p, db_val))
         bass_sub_ratio = (
             sum(1 for _ts, _te, p, _v in filtered_pairs if p < 28) / float(max(1, len(filtered_pairs)))
             if (not is_drum and 32 <= prog <= 39 and filtered_pairs)
@@ -876,8 +1022,44 @@ def _reconstruct_midi_velocities_and_polish(
                 }
             )
 
+    # Auto-calibrate dynamic velocity mapping using song-wide 10th..95th harmonic dB percentiles
+    mel_dbs = [x[3] for t in note_tracks if not t["is_drum"] for x in t["pairs"]]
+    drum_dbs = [x[3] for t in note_tracks if t["is_drum"] for x in t["pairs"]]
+
+    def _pct_bounds(vals: list, min_span: float, default_lo: float, default_hi: float) -> Tuple[float, float]:
+        if len(vals) < 4:
+            return default_lo, default_hi
+        lo, hi = [float(v) for v in np.percentile(vals, [10, 95])]
+        if (hi - lo) < min_span:
+            mid = 0.5 * (lo + hi)
+            lo, hi = mid - 0.5 * min_span, mid + 0.5 * min_span
+        return lo, hi
+
+    mel_lo, mel_hi = _pct_bounds(mel_dbs, 18.0, -56.0, -24.0)
+    drm_lo, drm_hi = _pct_bounds(drum_dbs, 16.0, -50.0, -18.0)
+
+    for t in note_tracks:
+        is_d = t["is_drum"]
+        prog_t = int(t["program"])
+        lo_db, hi_db = (drm_lo, drm_hi) if is_d else (mel_lo, mel_hi)
+        if is_d:
+            lo_v, hi_v = 52, 116
+        elif 32 <= prog_t <= 39:
+            lo_v, hi_v = 60, 104
+        elif (16 <= prog_t <= 23) or (48 <= prog_t <= 55) or (88 <= prog_t <= 95):
+            lo_v, hi_v = 38, 82
+        else:
+            lo_v, hi_v = 46, 108
+        span_db = max(1e-3, hi_db - lo_db)
+        t["pairs"] = [
+            (ts, te, p, max(1, min(127, int(round(lo_v + max(0.0, min(1.0, (float(dbv) - lo_db) / span_db)) * (hi_v - lo_v))))))
+            for ts, te, p, dbv in t["pairs"]
+        ]
+
     if solo_spec is None:
         note_tracks = _apply_style_palette(note_tracks, style=style, tick_to_sec=tick_to_sec)
+        if dedup_cross_track:
+            note_tracks = _deduplicate_cross_track(note_tracks, tick_to_sec=tick_to_sec)
 
     # In Solo Instrument mode: consolidate melodic parts onto canonical solo track if requested
     if solo_spec is not None:
@@ -1182,15 +1364,22 @@ def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: b
 
     evs = _collect(model, wav_tensor, None, _auto_batch(4), False, pcb)
     sal = _Salience(wav_tensor)
+    base_idx = _NoteIndex()
+    for s, e, p, _i in base_pairs:
+        base_idx.add(s, e, p)
     ends = {id(e.start_event): e for e in evs if isinstance(e, NoteEndEvent)}
     kept_events: list = []
     counts: Dict[str, int] = defaultdict(int)
     for e in sorted((x for x in evs if isinstance(x, NoteStartEvent)), key=lambda x: x.start_time):
-        if e.instrument not in detected or not sal.verify(e.pitch, e.start_time):
+        if e.instrument not in detected:
             continue
+        if not base_idx.is_novel(e.pitch, e.start_time, tol=0.05) or not sal.verify(e.pitch, e.start_time):
+            continue
+        end_ev = ends.get(id(e))
+        end_t = end_ev.end_time if end_ev is not None else e.start_time + 0.5
+        base_idx.add(e.start_time, end_t, e.pitch)
         e.index += 10_000_000
         kept_events.append(e)
-        end_ev = ends.get(id(e))
         if end_ev is not None:
             kept_events.append(end_ev)
         counts[e.instrument] += 1
@@ -1216,20 +1405,21 @@ def _find_ai_python(override: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def _run_6stem_separation(
+def _run_stem_separation(
     input_audio: str,
     tmp_dir: str,
     device: str,
     ai_python: Optional[str],
+    mode: str = "vocal-clean",
 ) -> Optional[dict]:
-    """Run HTDemucs_6s inside ai_venv subprocess so CUDA memory is completely released afterward."""
+    """Run HTDemucs inside ai_venv subprocess so CUDA memory is completely released afterward."""
     ai_py = _find_ai_python(ai_python)
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stem_split_helper.py")
     if not ai_py or not os.path.isfile(helper):
         return None
-    stem_dir = os.path.join(tmp_dir, "stems_6s")
+    stem_dir = os.path.join(tmp_dir, "stems_sep")
     proc = subprocess.run(
-        [ai_py, helper, input_audio, stem_dir, "--device", device],
+        [ai_py, helper, input_audio, stem_dir, "--device", device, "--mode", mode],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1237,7 +1427,7 @@ def _run_6stem_separation(
     manifest_p = os.path.join(stem_dir, "manifest.json")
     if proc.returncode != 0 or not os.path.isfile(manifest_p):
         err_tail = (proc.stderr or "").strip().splitlines()[-3:]
-        print(f"Warning: 6-stem separation failed; falling back to full mix ({' | '.join(err_tail)})", file=sys.stderr)
+        print(f"Warning: stem separation failed; falling back to full mix ({' | '.join(err_tail)})", file=sys.stderr)
         return None
     try:
         return json.loads(Path(manifest_p).read_text(encoding="utf-8"))
@@ -1508,20 +1698,43 @@ def run_muscriptor(
     _emit(json_progress, 0.05, f"Decoding audio ({os.path.basename(input_audio)})...")
     peak_vram_mb = 0.0
     with tempfile.TemporaryDirectory() as tmpd:
-        want_6stem = mode == "full" and stem_split in ("auto", "6stem")
         manifest = None
         used_6stem = False
-        if want_6stem and _find_ai_python(ai_python):
-            _emit(json_progress, 0.06, "Separating 6 clean stems via HTDemucs_6s (eliminating bleed)...")
-            manifest = _run_6stem_separation(input_audio, tmpd, device=device, ai_python=ai_python)
-            if manifest is not None and os.path.isfile(manifest.get("mix_path", "")):
+        used_split_mode = "off"
+        if mode == "full" and stem_split in ("auto", "vocal-clean", "6stem") and _find_ai_python(ai_python):
+            req_sep = "6stem" if stem_split == "6stem" else "vocal-clean"
+            stage_sep = (
+                "Separating 6 isolated stems via HTDemucs_6s..."
+                if req_sep == "6stem"
+                else "Cleaning vocals from mix via HTDemucs (keeping coherent instrumental)..."
+            )
+            _emit(json_progress, 0.06, stage_sep)
+            manifest = _run_stem_separation(input_audio, tmpd, device=device, ai_python=ai_python, mode=req_sep)
+            if manifest is not None and req_sep == "6stem" and os.path.isfile(manifest.get("mix_path", "")):
                 used_6stem = True
+                used_split_mode = "6stem"
                 wav_path = manifest["mix_path"]
                 dur_sec = float(manifest.get("duration_sec", 0.0))
-            elif stem_split == "6stem":
-                print("Warning: 6-stem separation unavailable; falling back to full-mix MuScriptor", file=sys.stderr)
+            elif manifest is not None and req_sep == "vocal-clean" and os.path.isfile(manifest.get("mix_path", "")):
+                mix_rms = float(manifest.get("mix_rms_dbfs", -60.0))
+                voc_rms = float(manifest.get("vocals_rms_dbfs", -120.0))
+                inst_p = manifest.get("inst_path", "")
+                if voc_rms >= mix_rms - 16.0 and os.path.isfile(inst_p):
+                    wav_path = inst_p
+                    used_split_mode = "vocal-clean"
+                else:
+                    wav_path = manifest["mix_path"]
+                    used_split_mode = "off"
+                dur_sec = float(manifest.get("duration_sec", 0.0))
+                print(
+                    f"[vocal-clean] mix={mix_rms:.1f} dBFS, vocals={voc_rms:.1f} dBFS -> using {used_split_mode}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif stem_split in ("vocal-clean", "6stem"):
+                print("Warning: stem separation unavailable; falling back to direct full-mix MuScriptor", file=sys.stderr)
 
-        if not used_6stem:
+        if manifest is None:
             wav_path, dur_sec = _decode_to_temp_wav(input_audio, tmpd)
 
         size_lbl = {"large": "1.3B", "medium": "300M", "small": "100M"}.get(model_size, model_size)
@@ -1612,6 +1825,7 @@ def run_muscriptor(
                 stitch_boundaries=(speed == "fast"),
                 playability=playability,
                 style=style,
+                dedup_cross_track=bool(used_6stem or recovered),
             )
             if bpm <= 20.0:
                 bpm = parsed_bpm
@@ -1643,7 +1857,7 @@ def run_muscriptor(
         "quant": quant_mode,
         "peak_vram_mb": peak_vram_mb,
         "recovered": recovered,
-        "stem_split": "6stem" if used_6stem else "off",
+        "stem_split": used_split_mode,
         "playability": bool(playability),
         "style": style,
         "speed": speed,
@@ -1675,9 +1889,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--quant", choices=["auto", "int8", "int4", "fp16", "fp32"], default="auto")
     parser.add_argument("--recover", choices=["auto", "off"], default="auto")
     parser.add_argument("--speed", choices=["accurate", "fast"], default="accurate")
-    parser.add_argument("--stem-split", choices=["auto", "6stem", "off"], default="auto")
+    parser.add_argument("--stem-split", choices=["auto", "vocal-clean", "off", "6stem"], default="auto")
     parser.add_argument("--playability", choices=["on", "off"], default="on")
-    parser.add_argument("--style", choices=["auto", "vpop", "vietnamese", "standard"], default="auto")
+    parser.add_argument("--style", choices=list(STYLE_CHOICES), default="auto")
     parser.add_argument("--ai-python", default=None, help="Optional path to ai_venv Python for 6-stem isolation")
     parser.add_argument("--clean", choices=["off", "balanced", "strict"], default="balanced")
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
