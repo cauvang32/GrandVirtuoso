@@ -627,15 +627,23 @@ def _apply_style_palette(
     """Remap decoded tracks across 11 universal genres + auto 808 sub-bass detection."""
     import statistics
 
-    # Drop tiny stray hallucinated tracks cleanly
+    # Drop tiny stray hallucinated tracks cleanly while preserving sustained legato parts
+    def _tot_dur(t_dict: dict) -> float:
+        return sum(max(0.0, tick_to_sec(te) - tick_to_sec(ts)) for ts, te, _p, _v in t_dict["pairs"])
+
     mel_tracks = [t for t in note_tracks if not t["is_drum"]]
-    substantial = [t for t in mel_tracks if len(t["pairs"]) >= 30]
+    substantial = [t for t in mel_tracks if len(t["pairs"]) >= 30 or _tot_dur(t) >= 8.0]
+    min_keep = 0
     if len(mel_tracks) >= 6:
-        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 15]
+        min_keep = 15
     elif len(mel_tracks) >= 4 and len(substantial) >= 2:
-        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 12]
+        min_keep = 12
     elif len(substantial) >= 2:
-        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 6]
+        min_keep = 6
+    if min_keep > 0:
+        note_tracks = [
+            t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= min_keep or _tot_dur(t) >= 2.5
+        ]
 
     st = (style or "auto").strip().lower()
     if st not in STYLE_CHOICES:
@@ -1308,6 +1316,115 @@ class _NoteIndex:
         return True
 
 
+_INSTRUMENT_FAMILIES: Dict[str, str] = {
+    "acoustic_piano": "piano",
+    "electric_piano": "piano",
+    "chromatic_percussion": "percussion",
+    "organ": "organ",
+    "acoustic_guitar": "guitar",
+    "clean_electric_guitar": "guitar",
+    "distorted_electric_guitar": "guitar",
+    "acoustic_bass": "bass",
+    "electric_bass": "bass",
+    "violin": "strings",
+    "viola": "strings",
+    "cello": "strings",
+    "contrabass": "bass",
+    "orchestral_harp": "harp",
+    "timpani": "drums",
+    "string_ensemble": "strings",
+    "synth_strings": "strings",
+    "voice": "voice",
+    "orchestra_hit": "brass",
+    "trumpet": "brass",
+    "trombone": "brass",
+    "tuba": "brass",
+    "french_horn": "brass",
+    "brass_section": "brass",
+    "soprano_and_alto_sax": "winds",
+    "tenor_sax": "winds",
+    "baritone_sax": "winds",
+    "oboe": "winds",
+    "english_horn": "winds",
+    "bassoon": "winds",
+    "clarinet": "winds",
+    "flutes": "winds",
+    "synth_lead": "synth_lead",
+    "synth_pad": "strings",
+    "drums": "drums",
+}
+
+
+def _instrument_family(inst: str) -> str:
+    return _INSTRUMENT_FAMILIES.get(inst, inst)
+
+
+class _DrumOnsetVerifier:
+    """Fast transient & band-energy check for recovered drum hits at 16 kHz."""
+
+    def __init__(self, wav_tensor, sr: int = 16000):
+        import numpy as np
+        import torch
+
+        mono = wav_tensor.detach().cpu().float().reshape(wav_tensor.shape[0], -1).mean(0)
+        n_fft = 2048
+        hop = 256
+        stft = torch.stft(mono, n_fft=n_fft, hop_length=hop, window=torch.hann_window(n_fft), return_complex=True)
+        mag = torch.abs(stft).numpy()
+        self.np = np
+        self.fps = sr / float(hop)
+        self.nf = mag.shape[1]
+        hz = sr / float(n_fft)
+
+        def _band_curve(lo_hz: float, hi_hz: float):
+            b0 = max(1, int(lo_hz / hz))
+            b1 = min(mag.shape[0], int(hi_hz / hz) + 1)
+            curve = mag[b0:b1].mean(axis=0)
+            floor = float(np.percentile(curve, 30)) if curve.size else 0.0
+            peak = float(np.percentile(curve, 97)) if curve.size else 0.0
+            return curve, max(1e-7, floor), max(1e-6, peak)
+
+        self.bands = {
+            "kick": _band_curve(40.0, 150.0),
+            "snare": _band_curve(150.0, 2500.0),
+            "hat": _band_curve(3500.0, 7800.0),
+        }
+
+    def verify(self, pitch: int, t: float) -> bool:
+        band_key = "kick" if pitch in (35, 36) else ("hat" if pitch >= 42 else "snare")
+        curve, floor, peak = self.bands[band_key]
+        if self.nf < 2 or peak <= floor * 1.4:
+            return False
+        f0 = max(0, min(self.nf - 1, int((t - 0.045) * self.fps)))
+        f1 = max(f0 + 1, min(self.nf, int((t + 0.055) * self.fps) + 1))
+        local_max = float(self.np.max(curve[f0:f1]))
+        return local_max >= max(floor * 1.8, peak * 0.14)
+
+
+class _DrumHitIndex:
+    """Deduplication index for drum hits (pitch-aware within +/- tol seconds)."""
+
+    def __init__(self):
+        import bisect
+
+        self._bisect = bisect
+        self.by_pitch: Dict[int, List[float]] = defaultdict(list)
+
+    def add(self, pitch: int, t: float) -> None:
+        self._bisect.insort(self.by_pitch[pitch], t)
+
+    def is_novel(self, pitch: int, t: float, tol: float = 0.035) -> bool:
+        lst = self.by_pitch.get(pitch)
+        if not lst:
+            return True
+        i = self._bisect.bisect_left(lst, t)
+        if i > 0 and abs(lst[i - 1] - t) <= tol:
+            return False
+        if i < len(lst) and abs(lst[i] - t) <= tol:
+            return False
+        return True
+
+
 def _events_to_pairs(events) -> List[Tuple[float, float, int, str]]:
     from muscriptor.events import NoteEndEvent, NoteStartEvent
 
@@ -1319,11 +1436,32 @@ def _events_to_pairs(events) -> List[Tuple[float, float, int, str]]:
     return out
 
 
-def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: bool, size_lbl: str):
-    """Sequential (tie-forced) decoding is the most accurate for notes, but its forced ties can lock
-    the whole song onto one instrument. Use an unconstrained batched pass purely as an *instrument
-    detector*: instruments it reliably finds that the sequential pass (almost) never emitted are
-    added from that pass, after an audio salience check.
+def _group_chunk_spans(chunks: List[int]) -> List[Tuple[int, int]]:
+    """Group sorted chunk indices into contiguous spans (bridging 1-chunk gaps)."""
+    if not chunks:
+        return []
+    spans: List[Tuple[int, int]] = []
+    s0 = prev = chunks[0]
+    for k in chunks[1:]:
+        if k - prev <= 2:
+            prev = k
+        else:
+            spans.append((s0, prev))
+            s0 = prev = k
+    spans.append((s0, prev))
+    return spans
+
+
+def _recover_missed_instruments(
+    model,
+    wav_tensor,
+    base_events,
+    json_progress: bool,
+    size_lbl: str,
+    recog_manifest: Optional[dict] = None,
+):
+    """Family-aware, chunk-scoped & drum-capable recovery of genuinely missed instruments.
+    Uses Stage-1 YourMT3+ chunk map when available, or falls back to MuScriptor's own scout pass.
     Returns (extra_events, {instrument: count}).
     """
     import numpy as np
@@ -1331,15 +1469,133 @@ def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: b
     from muscriptor.events import NoteEndEvent, NoteStartEvent
 
     seg = 80000
+    base_starts = [e for e in base_events if isinstance(e, NoteStartEvent)]
     base_pairs = _events_to_pairs(base_events)
     base_count: Dict[str, int] = defaultdict(int)
-    for _s, _e, _p, inst in base_pairs:
-        base_count[inst] += 1
+    base_fam_chunks: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    drum_idx = _DrumHitIndex()
+    for e in base_starts:
+        base_count[e.instrument] += 1
+        ck = max(0, int(math.floor(e.start_time / 5.0)))
+        base_fam_chunks[ck][_instrument_family(e.instrument)] += 1
+        if e.instrument == "drums":
+            drum_idx.add(e.pitch, e.start_time)
+
+    base_idx = _NoteIndex()
+    for s, e, p, _i in base_pairs:
+        base_idx.add(s, e, p)
+
+    sal: Optional[_Salience] = None
+    drum_ver: Optional[_DrumOnsetVerifier] = None
 
     wav = wav_tensor.detach().float()
     if wav.dim() == 1:
         wav = wav.unsqueeze(0)
-    n_chunks = int(np.ceil(wav.shape[-1] / seg))
+    n_chunks = max(1, int(np.ceil(wav.shape[-1] / seg)))
+    dur_sec = float(wav.shape[-1]) / 16000.0
+
+    # Path A: Guided surgical span recovery using Stage-1 YourMT3+ instrument recognition
+    if recog_manifest and recog_manifest.get("song_counts"):
+        song_counts: Dict[str, int] = recog_manifest.get("song_counts", {})
+        chunk_counts: List[Dict[str, int]] = recog_manifest.get("chunk_counts", [])
+        min_song = 12 if dur_sec >= 30.0 else 5
+
+        candidates: List[Tuple[int, int, str, List[int]]] = []
+        for inst, scnt in sorted(song_counts.items(), key=lambda kv: -kv[1]):
+            if int(scnt) < min_song:
+                continue
+            fam = _instrument_family(inst)
+            min_ck = 3 if inst in ("drums", "acoustic_piano", "acoustic_guitar", "clean_electric_guitar", "distorted_electric_guitar") else 2
+            max_base_fam = 1 if inst in ("drums", "electric_bass", "acoustic_bass") else 0
+            miss_chunks = [
+                k
+                for k in range(min(n_chunks, len(chunk_counts)))
+                if chunk_counts[k].get(inst, 0) >= min_ck and base_fam_chunks[k].get(fam, 0) <= max_base_fam
+            ]
+            min_miss_chunks = 2 if n_chunks >= 6 else 1
+            if len(miss_chunks) >= min_miss_chunks:
+                miss_notes = sum(chunk_counts[k].get(inst, 0) for k in miss_chunks)
+                prio = 2 if fam in ("drums", "bass") else 1
+                candidates.append((prio, miss_notes, inst, miss_chunks))
+
+        candidates.sort(key=lambda x: (-x[0], -x[1]))
+        chosen: List[Tuple[str, List[int]]] = []
+        used_fams = set()
+        for _prio, _mn, inst, miss_chunks in candidates:
+            fam = _instrument_family(inst)
+            if fam in used_fams:
+                continue
+            used_fams.add(fam)
+            chosen.append((inst, miss_chunks))
+            if len(chosen) >= 4:
+                break
+
+        print(
+            f"[recover-hybrid] base={dict(base_count)} targets={[(i, len(c)) for i, c in chosen]}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not chosen:
+            return [], {}
+
+        total_span_chunks = sum((b - a + 1) for _inst, chs in chosen for a, b in _group_chunk_spans(chs))
+        done_chunks = 0
+        kept_events: list = []
+        counts: Dict[str, int] = defaultdict(int)
+        index_base = 10_000_000
+
+        for inst, miss_chunks in chosen:
+            spans = _group_chunk_spans(miss_chunks)
+            for a, b in spans:
+                span_wav = wav[:, a * seg : (b + 1) * seg]
+                if span_wav.shape[-1] == 0:
+                    continue
+                span_n = b - a + 1
+
+                def pcb(done, _tot, _inst=inst, _base=done_chunks):
+                    cur = min(total_span_chunks, _base + done)
+                    _emit(
+                        json_progress,
+                        0.74 + 0.14 * cur / float(max(1, total_span_chunks)),
+                        f"MuScriptor {size_lbl} recovering {_inst.replace('_', ' ')} ({cur}/{total_span_chunks} chunks)...",
+                    )
+
+                pcb(0, span_n)
+                evs = _collect_masked(model, span_wav, [inst], [inst], _auto_batch(4), False, pcb)
+                done_chunks += span_n
+                offset_sec = float(a) * 5.0
+                ends = {id(ev.start_event): ev for ev in evs if isinstance(ev, NoteEndEvent)}
+                for ev in sorted((x for x in evs if isinstance(x, NoteStartEvent)), key=lambda x: x.start_time):
+                    ev.start_time += offset_sec
+                    end_ev = ends.get(id(ev))
+                    if end_ev is not None:
+                        end_ev.end_time += offset_sec
+                    if ev.instrument != inst:
+                        continue
+                    if inst == "drums":
+                        if drum_ver is None:
+                            drum_ver = _DrumOnsetVerifier(wav_tensor)
+                        if not drum_idx.is_novel(ev.pitch, ev.start_time) or not drum_ver.verify(ev.pitch, ev.start_time):
+                            continue
+                        drum_idx.add(ev.pitch, ev.start_time)
+                    else:
+                        if sal is None:
+                            sal = _Salience(wav_tensor)
+                        if not base_idx.is_novel(ev.pitch, ev.start_time, tol=0.055) or not sal.verify(ev.pitch, ev.start_time):
+                            continue
+                        end_t = end_ev.end_time if end_ev is not None else ev.start_time + 0.5
+                        base_idx.add(ev.start_time, end_t, ev.pitch)
+                    ev.index += index_base
+                    kept_events.append(ev)
+                    if end_ev is not None:
+                        kept_events.append(end_ev)
+                    counts[inst] += 1
+                    base_fam_chunks[max(0, int(math.floor(ev.start_time / 5.0)))][_instrument_family(inst)] += 1
+                index_base += 1_000_000
+
+        return kept_events, dict(counts)
+
+    # Path B: Fallback self-scout pass (CPU or when ai_venv is unavailable)
     eligible = []
     for k in range(n_chunks):
         chunk = wav[:, k * seg : (k + 1) * seg]
@@ -1357,11 +1613,11 @@ def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: b
         pieces.append(chunk)
     sample = torch.cat(pieces, dim=-1)
 
-    _emit(json_progress, 0.72, "Scanning for instruments the sequential pass may have missed...")
+    _emit(json_progress, 0.72, "Scanning for instruments the main pass may have missed...")
     sample_events = _collect(model, sample, None, _auto_batch(4), False)
     found: Dict[str, int] = defaultdict(int)
     for e in sample_events:
-        if isinstance(e, NoteStartEvent) and e.instrument != "drums":
+        if isinstance(e, NoteStartEvent):
             found[e.instrument] += 1
     detected = [
         inst
@@ -1382,21 +1638,26 @@ def _recover_missed_instruments(model, wav_tensor, base_events, json_progress: b
         _emit(json_progress, 0.76 + 0.12 * done / float(max(1, tot)), f"Recovering missed instruments ({done}/{tot} chunks)...")
 
     evs = _collect(model, wav_tensor, None, _auto_batch(4), False, pcb)
-    sal = _Salience(wav_tensor)
-    base_idx = _NoteIndex()
-    for s, e, p, _i in base_pairs:
-        base_idx.add(s, e, p)
     ends = {id(e.start_event): e for e in evs if isinstance(e, NoteEndEvent)}
     kept_events: list = []
     counts: Dict[str, int] = defaultdict(int)
     for e in sorted((x for x in evs if isinstance(x, NoteStartEvent)), key=lambda x: x.start_time):
         if e.instrument not in detected:
             continue
-        if not base_idx.is_novel(e.pitch, e.start_time, tol=0.05) or not sal.verify(e.pitch, e.start_time):
-            continue
         end_ev = ends.get(id(e))
-        end_t = end_ev.end_time if end_ev is not None else e.start_time + 0.5
-        base_idx.add(e.start_time, end_t, e.pitch)
+        if e.instrument == "drums":
+            if drum_ver is None:
+                drum_ver = _DrumOnsetVerifier(wav_tensor)
+            if not drum_idx.is_novel(e.pitch, e.start_time) or not drum_ver.verify(e.pitch, e.start_time):
+                continue
+            drum_idx.add(e.pitch, e.start_time)
+        else:
+            if sal is None:
+                sal = _Salience(wav_tensor)
+            if not base_idx.is_novel(e.pitch, e.start_time, tol=0.05) or not sal.verify(e.pitch, e.start_time):
+                continue
+            end_t = end_ev.end_time if end_ev is not None else e.start_time + 0.5
+            base_idx.add(e.start_time, end_t, e.pitch)
         e.index += 10_000_000
         kept_events.append(e)
         if end_ev is not None:
@@ -1452,6 +1713,41 @@ def _run_stem_separation(
         return json.loads(Path(manifest_p).read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"Warning: failed reading stem manifest ({exc}); falling back to full mix", file=sys.stderr)
+        return None
+
+
+def _run_instrument_recognizer(
+    input_audio: str,
+    tmp_dir: str,
+    device: str,
+    ai_python: Optional[str],
+) -> Optional[dict]:
+    """Run YourMT3+ hybrid per-chunk instrument recognizer in ai_venv subprocess (frees VRAM afterward)."""
+    ai_py = _find_ai_python(ai_python)
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instrument_recognizer_helper.py")
+    if not ai_py or not os.path.isfile(helper):
+        return None
+    out_json = os.path.join(tmp_dir, "recog_manifest.json")
+    proc = subprocess.run(
+        [ai_py, helper, input_audio, out_json, "--device", device],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0 or not os.path.isfile(out_json):
+        err_tail = (proc.stderr or "").strip().splitlines()[-3:]
+        print(f"Warning: hybrid instrument recognizer skipped ({' | '.join(err_tail)})", file=sys.stderr, flush=True)
+        return None
+    try:
+        data = json.loads(Path(out_json).read_text(encoding="utf-8"))
+        print(
+            f"[recog-hybrid] detected song instruments={data.get('song_counts', {})}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return data
+    except Exception as exc:
+        print(f"Warning: failed reading recognizer manifest ({exc})", file=sys.stderr, flush=True)
         return None
 
 
@@ -1756,6 +2052,18 @@ def run_muscriptor(
         if manifest is None:
             wav_path, dur_sec = _decode_to_temp_wav(input_audio, tmpd)
 
+        recog_manifest: Optional[dict] = None
+        if (
+            mode == "full"
+            and not used_6stem
+            and recover == "auto"
+            and speed != "fast"
+            and dev != "cpu"
+            and _find_ai_python(ai_python)
+        ):
+            _emit(json_progress, 0.08, "Recognizing instruments across song (YourMT3+ neural guide)...")
+            recog_manifest = _run_instrument_recognizer(wav_path, tmpd, device=device, ai_python=ai_python)
+
         size_lbl = {"large": "1.3B", "medium": "300M", "small": "100M"}.get(model_size, model_size)
         _emit(json_progress, 0.10, f"Analyzing beat & tempo grid before loading {size_lbl}...")
         wav_tensor = load_audio(wav_path, target_sr=16000)
@@ -1815,7 +2123,12 @@ def run_muscriptor(
                 if do_recover:
                     try:
                         extra, recovered = _recover_missed_instruments(
-                            model, wav_tensor, collected_events, json_progress, size_lbl
+                            model,
+                            wav_tensor,
+                            collected_events,
+                            json_progress,
+                            size_lbl,
+                            recog_manifest=recog_manifest,
                         )
                         collected_events.extend(extra)
                     except Exception as exc:  # recovery must never fail the job
@@ -1844,7 +2157,7 @@ def run_muscriptor(
                 stitch_boundaries=(speed == "fast"),
                 playability=playability,
                 style=style,
-                dedup_cross_track=bool(used_6stem or recovered),
+                dedup_cross_track=bool(used_6stem),
             )
             if bpm <= 20.0:
                 bpm = parsed_bpm
@@ -1876,6 +2189,7 @@ def run_muscriptor(
         "quant": quant_mode,
         "peak_vram_mb": peak_vram_mb,
         "recovered": recovered,
+        "guided_instruments": sorted((recog_manifest or {}).get("song_counts", {}).keys()),
         "stem_split": used_split_mode,
         "playability": bool(playability),
         "style": style,

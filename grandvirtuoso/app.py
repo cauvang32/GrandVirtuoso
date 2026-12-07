@@ -3203,7 +3203,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Legacy Full Song (HTDemucs + YourMT3+)", "multi"),
         ]
         mode_hints = {
-            "muscriptor_full": "Best open-source full-mix AI (~50–65% typical on dense mixes; great editable draft for FL Lanes).",
+            "muscriptor_full": "Hybrid multi-instrument AI (YourMT3+ instrument recognition + MuScriptor 1.3B) for full songs.",
             "solo": "Studio-grade accuracy (~95%+) specifically for solo piano audio.",
             "muscriptor_solo": "Best for isolated single-instrument recordings (guitar, violin, flute, bass, vocals).",
             "target": "Extract or re-arrange a song onto selected target instruments.",
@@ -3445,7 +3445,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_speed_row = _make_adv_row("Decoding", mus_speed_dd)
 
         mus_recovers = [
-            ("Smart Recovery (Auto)", "auto"),
+            ("Smart Hybrid Guide (Recommended)", "auto"),
             ("Off (Single Pass)", "off"),
         ]
         mus_recover_dd = Gtk.DropDown.new_from_strings([r[0] for r in mus_recovers])
