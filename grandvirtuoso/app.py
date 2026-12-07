@@ -3027,7 +3027,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         cancel_btn.connect("clicked", on_cancel)
         run_btn.connect("clicked", on_run)
-        dlg.set_child(box)
+        dlg.set_child(outer_box)
         dlg.present(self)
         return dlg
 
@@ -3056,11 +3056,21 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         dlg = Adw.Dialog(title="AI Audio → MIDI Studio")
         dlg.set_content_width(580)
 
+        outer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        body_scroll = Gtk.ScrolledWindow()
+        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body_scroll.set_propagate_natural_height(True)
+        body_scroll.set_max_content_height(600)
+        body_scroll.set_vexpand(True)
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.set_margin_top(18)
-        box.set_margin_bottom(18)
+        box.set_margin_bottom(12)
         box.set_margin_start(18)
         box.set_margin_end(18)
+        body_scroll.set_child(box)
+        outer_box.append(body_scroll)
 
         # Hardware Status Row
         hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -3358,11 +3368,6 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         adv_expander = Gtk.Expander(label="Advanced Settings")
         adv_expander.set_expanded(False)
 
-        adv_scroll = Gtk.ScrolledWindow()
-        adv_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        adv_scroll.set_propagate_natural_height(True)
-        adv_scroll.set_max_content_height(300)
-
         adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         adv_box.add_css_class("gv-track-card")
         adv_box.set_margin_top(6)
@@ -3469,8 +3474,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         split_sw = Gtk.Switch(active=True)
         _make_adv_row("Split Piano L/R", split_sw)
 
-        adv_scroll.set_child(adv_box)
-        adv_expander.set_child(adv_scroll)
+        adv_expander.set_child(adv_box)
 
         # Target Instrument Set List panel (visible when 'target' mode is chosen; Auto-Detect ON by default)
         target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -3603,6 +3607,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.append(also_sheet_row)
         box.append(adv_expander)
 
+        footer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        footer_box.set_margin_top(10)
+        footer_box.set_margin_bottom(16)
+        footer_box.set_margin_start(18)
+        footer_box.set_margin_end(18)
+
         stage_lbl = Gtk.Label(label="Ready (Auto Hardware)")
         stage_lbl.add_css_class("gv-song-meta")
         stage_lbl.set_halign(Gtk.Align.START)
@@ -3611,12 +3621,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         stage_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         stage_lbl.set_max_width_chars(64)
         stage_lbl.set_visible(False)
-        box.append(stage_lbl)
+        footer_box.append(stage_lbl)
 
         prog_bar = Gtk.ProgressBar()
         prog_bar.set_show_text(True)
         prog_bar.set_visible(False)
-        box.append(prog_bar)
+        footer_box.append(prog_bar)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_row.set_halign(Gtk.Align.END)
@@ -3625,7 +3635,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         run_btn.add_css_class("suggested-action")
         btn_row.append(cancel_btn)
         btn_row.append(run_btn)
-        box.append(btn_row)
+        footer_box.append(btn_row)
+        outer_box.append(footer_box)
 
         def on_cancel(_b: Gtk.Button) -> None:
             p = proc_holder["proc"]
@@ -3848,7 +3859,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         cancel_btn.connect("clicked", on_cancel)
         run_btn.connect("clicked", on_run)
-        dlg.set_child(box)
+        dlg.set_child(outer_box)
         dlg.present(self)
 
     # ------------------------------------------------------------------ Human-Playable Sheet PDF
@@ -4133,7 +4144,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         cancel_btn.connect("clicked", on_cancel)
         run_btn.connect("clicked", on_run)
-        dlg.set_child(box)
+        dlg.set_child(outer_box)
         dlg.present(self)
         if auto_start and init_mid:
             GLib.idle_add(on_run)
