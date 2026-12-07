@@ -53,6 +53,7 @@ AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".aac", ".wma", 
 SHEET_IMG_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 AI_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "transcribe.py")
 MUSCRIPTOR_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "muscriptor_worker.py")
+STUDIO_HYBRID_WORKER = os.path.join(PROJECT_ROOT, "ai_transcriber", "studio_hybrid_worker.py")
 SHEET_WORKER = os.path.join(PROJECT_ROOT, "sheet_engraver", "generate_sheet.py")
 OMR_WORKER = os.path.join(PROJECT_ROOT, "pdf_omr", "convert_pdf.py")
 
@@ -3195,7 +3196,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         # AI Mode dropdown + live description
         modes = [
-            ("Full Song — Multi-Instrument (MuScriptor 1.3B)", "muscriptor_full"),
+            ("Full Song — Studio Ultra (BS-RoFormer 6-Stem + Dettato v2)", "studio_ultra"),
+            ("Full Song — MuScriptor 1.3B (Alternative Multi-Instrument)", "muscriptor_full"),
             ("Solo Piano — Studio Accuracy (Transkun v2)", "solo"),
             ("Solo Instrument — Guitar / Violin / Wind (MuScriptor 1.3B)", "muscriptor_solo"),
             ("Cover / Arrange to Instruments (YourMT3+)", "target"),
@@ -3203,6 +3205,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Legacy Full Song (HTDemucs + YourMT3+)", "multi"),
         ]
         mode_hints = {
+            "studio_ultra": "Highest-accuracy full-song AI (BS-RoFormer 6-stem + Dettato v2 + Beat This!). No HF token needed.",
             "muscriptor_full": "Hybrid multi-instrument AI (YourMT3+ instrument recognition + MuScriptor 1.3B) for full songs.",
             "solo": "Studio-grade accuracy (~95%+) specifically for solo piano audio.",
             "muscriptor_solo": "Best for isolated single-instrument recordings (guitar, violin, flute, bass, vocals).",
@@ -3217,7 +3220,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
 
-        mode_hint_lbl = Gtk.Label(label=mode_hints["muscriptor_full"])
+        mode_hint_lbl = Gtk.Label(label=mode_hints["studio_ultra"])
         mode_hint_lbl.add_css_class("dim-label")
         mode_hint_lbl.add_css_class("gv-song-meta")
         mode_hint_lbl.set_halign(Gtk.Align.START)
@@ -3458,6 +3461,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             tooltip="Clamp Bass E1–G4, cap Guitar chords to 3–4 notes, smooth String legato",
         )
 
+        ultra_voc_sw = Gtk.Switch(active=False)
+        ultra_voc_row = _make_adv_row(
+            "Include Vocals",
+            ultra_voc_sw,
+            tooltip="Also transcribe Lead Vocals stem into MIDI (off keeps pure instrumental tracks clean)",
+        )
+
         hw_modes = [
             ("Auto (Recommended)", "auto"),
             ("NVIDIA / AMD GPU", "cuda"),
@@ -3580,6 +3590,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             sel_mode = modes[int(mode_dd.get_selected())][1]
             sel_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
             is_mus = sel_mode in ("muscriptor_full", "muscriptor_solo")
+            is_ultra = sel_mode == "studio_ultra"
             mode_hint_lbl.set_text(mode_hints.get(sel_mode, ""))
             target_box.set_visible(sel_mode == "target")
             solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
@@ -3588,9 +3599,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_quant_row.set_visible(is_mus)
             mus_speed_row.set_visible(is_mus)
             mus_stem_row.set_visible(sel_mode == "muscriptor_full")
-            mus_style_row.set_visible(sel_mode == "muscriptor_full")
-            mus_play_row.set_visible(sel_mode == "muscriptor_full")
             mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem != "6stem")
+            mus_style_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
+            mus_play_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
+            ultra_voc_row.set_visible(is_ultra)
 
         mode_dd.connect("notify::selected", _on_mode_changed)
         mus_stem_dd.connect("notify::selected", _on_mode_changed)
@@ -3654,7 +3666,46 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             clean_val = clean_modes[int(clean_dd.get_selected())][1]
             hw_val = hw_modes[int(hw_dd.get_selected())][1]
 
-            if mode_val in ("muscriptor_full", "muscriptor_solo"):
+            if mode_val == "studio_ultra":
+                cur_mus_py = resolve_muscriptor_python()
+                if not cur_mus_py:
+                    dlg.close()
+                    dlg_need = Adw.AlertDialog(
+                        heading="Studio Ultra AI Runtime Not Installed",
+                        body="Install 'Studio Ultra + MuScriptor 1.3B Multi-Instrument AI Engine' in Setup Manager to use this pipeline.",
+                    )
+                    dlg_need.add_response("cancel", "Cancel")
+                    dlg_need.add_response("install", "Open Setup Manager")
+                    dlg_need.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+                    dlg_need.connect(
+                        "response",
+                        lambda _d, r: self._open_assets_manager_dialog() if r == "install" else None,
+                    )
+                    dlg_need.present(self)
+                    return
+                mus_style = mus_styles[int(mus_style_dd.get_selected())][1]
+                mus_play = "on" if mus_play_sw.get_active() else "off"
+                cmd = [
+                    cur_mus_py,
+                    STUDIO_HYBRID_WORKER,
+                    audio_p,
+                    out_p,
+                    "--style",
+                    mus_style,
+                    "--playability",
+                    mus_play,
+                    "--clean",
+                    clean_val,
+                    "--device",
+                    hw_val,
+                    "--json-progress",
+                ]
+                if ultra_voc_sw.get_active():
+                    cmd.append("--include-vocals")
+                cur_ai_for_stem = resolve_ai_python()
+                if cur_ai_for_stem:
+                    cmd.extend(["--ai-python", cur_ai_for_stem])
+            elif mode_val in ("muscriptor_full", "muscriptor_solo"):
                 cur_mus_py = resolve_muscriptor_python()
                 if not cur_mus_py:
                     dlg.close()
@@ -3773,6 +3824,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_recover_dd.set_sensitive(False)
             mus_speed_dd.set_sensitive(False)
             mus_play_sw.set_sensitive(False)
+            ultra_voc_sw.set_sensitive(False)
             solo_inst_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
@@ -3851,6 +3903,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 mus_recover_dd.set_sensitive(True)
                 mus_speed_dd.set_sensitive(True)
                 mus_play_sw.set_sensitive(True)
+                ultra_voc_sw.set_sensitive(True)
                 solo_inst_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)

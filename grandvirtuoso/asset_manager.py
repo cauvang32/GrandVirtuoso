@@ -143,11 +143,11 @@ ASSET_CATALOG: List[AssetSpec] = [
     ),
     AssetSpec(
         key="muscriptor_runtime",
-        name="MuScriptor 1.3B Next-Gen Multi-Instrument Engine (Kyutai + Mirelo)",
+        name="Studio Ultra + MuScriptor 1.3B Multi-Instrument AI Engine",
         category="ai_runtime",
-        size_mb=2600,
-        license_name="CC BY-NC 4.0 (HF Token)",
-        description="Flagship 1.3B full-song & solo-instrument Audio-to-MIDI engine (isolated muscriptor_venv via uv; requires free Hugging Face license acceptance).",
+        size_mb=3200,
+        license_name="Apache-2.0 / MIT / CC BY-NC 4.0",
+        description="Studio Ultra (BS-RoFormer 6-Stem + Dettato v2, zero-token) + MuScriptor 1.3B Full-Song & Solo AI runtime (isolated muscriptor_venv via uv).",
         recommended=False,
     ),
     AssetSpec(
@@ -768,13 +768,22 @@ def _install_muscriptor_runtime(
         raise InterruptedError("Installation cancelled by user")
 
     if progress_cb:
-        progress_cb(0.78, "Installing MuScriptor 1.3B Transformer + beat-this + Audio stack...")
+        progress_cb(0.75, "Installing Studio Ultra (BS-RoFormer 6-Stem + Dettato v2) + MuScriptor 1.3B...")
     _run_checked(
-        [uv_bin, "pip", "install", "--python", venv_py, "muscriptor"],
-        "MuScriptor install",
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--python",
+            venv_py,
+            "muscriptor",
+            "dettato",
+            "bs-roformer-infer @ git+https://github.com/openmirlab/bs-roformer-infer.git",
+        ],
+        "Studio Ultra + MuScriptor install",
     )
     if progress_cb:
-        progress_cb(1.0, "MuScriptor 1.3B engine installed!")
+        progress_cb(1.0, "Studio Ultra + MuScriptor 1.3B engine installed!")
     return venv_py
 
 

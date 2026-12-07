@@ -1537,7 +1537,7 @@ def _recover_missed_instruments(
                 for k in range(min(n_chunks, len(chunk_counts)))
                 if chunk_counts[k].get(inst, 0) >= min_ck
                 and base_fam_chunks[k].get(fam, 0) <= max_base_fam
-                and not (inst == "acoustic_piano" and k < len(piano_absent) and piano_absent[k])
+                and not (inst in ("acoustic_piano", "electric_piano") and k < len(piano_absent) and piano_absent[k])
             ]
             if miss_chunks:
                 miss_notes = sum(chunk_counts[k].get(inst, 0) for k in miss_chunks)
@@ -1934,6 +1934,7 @@ def _collect_union_guided(
 
         if is_p_abs:
             cand.pop("acoustic_piano", None)
+            cand.pop("electric_piano", None)
 
         valid = [inst for inst, _sc in cand.most_common(6) if inst in MT3_FULL_PLUS_GROUP_NAMES]
         other_active = k < len(o_ck) and o_ck[k] >= mix_k - 16.0
@@ -1945,7 +1946,7 @@ def _collect_union_guided(
         all_conditions.append(model._build_conditions(chunk, inst_group)[0])
         seek_times.append(k * 5.0)
 
-    no_piano_allowed = [g for g in MT3_FULL_PLUS_GROUP_NAMES if g != "acoustic_piano"]
+    no_piano_allowed = [g for g in MT3_FULL_PLUS_GROUP_NAMES if g not in ("acoustic_piano", "electric_piano")]
     forbid_piano = torch.tensor(
         model._tokenizer.forbidden_token_ids(no_piano_allowed),
         device=model._device,
