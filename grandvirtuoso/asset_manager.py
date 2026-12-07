@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-USER_AGENT = "GrandVirtuoso/3.0.0"
+USER_AGENT = "GrandVirtuoso/4.0.0"
 
 _DRAGONFLY_VERSION = "3.2.10"
 _SURGE_VERSION = "1.3.4"

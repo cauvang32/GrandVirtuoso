@@ -15,6 +15,11 @@
   <launchable type="desktop-id">io.grandvirtuoso.StudioPlayer.desktop</launchable>
   <url type="homepage">https://github.com/cauvang32/GrandVirtuoso</url>
   <releases>
+    <release version="4.0.0" date="2026-12-07">
+      <description>
+        <p>Major AI breakthrough release: Studio Ultra full-song Audio-to-MIDI engine combining clean full-mix Dettato v2 (Transcriber + EvidenceRepairer + 44.1 kHz DrumTranscriber) with BS-RoFormer-SW 6-stem physical STFT harmonic ownership routing, novelty-checked Surgical Bass and Climax-Guitar boosters, automatic Distorted/Clean/Acoustic Guitar classification, Beat This! bar-line alignment, zero-HF-token default workflow, MuScriptor 1.3B hybrid union decoding with electric_piano leak fixes and 11 universal genres, bar_offset velocity/timing sync fix, and a redesigned scrollable AI Studio dialog.</p>
+      </description>
+    </release>
     <release version="3.0.0" date="2026-12-06">
       <description>
         <p>Integrated Kyutai/Mirelo MuScriptor 1.3B Transformer (Full-Song Multi-Instrument &amp; Solo Non-Piano transcription), CPU-staged weight-only quantization (auto FP16, INT8, INT4 for 4-8 GB GPUs), detector-based Smart Missed-Instrument Recovery over Accurate Sequential decoding, torchaudio CUDA 12.4 alignment, and responsive AI dialog wrapping.</p>
