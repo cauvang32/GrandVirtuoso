@@ -274,7 +274,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         sec_ai = Gio.Menu()
         sec_ai.append("AI MP3 / Audio → MIDI...", "win.ai-audio")
         sec_ai.append("AI PDF Sheet → MIDI...", "win.pdf-omr")
-        sec_ai.append("Engrave Sheet Music PDF...", "win.sheet-pdf")
+        sec_ai.append("Engrave Sheet Music PDF & Guitar TAB...", "win.sheet-pdf")
         menu.append_section("AI & Sheet Music", sec_ai)
 
         sec_export = Gio.Menu()
@@ -3609,7 +3609,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         _on_mode_changed()
 
         also_sheet_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        also_sheet_lbl = Gtk.Label(label="Also generate Playable Sheet Music PDF")
+        also_sheet_lbl = Gtk.Label(label="Also generate Sheet Music / Guitar TAB PDF")
         also_sheet_lbl.add_css_class("gv-slider-label")
         also_sheet_lbl.set_hexpand(True)
         also_sheet_lbl.set_halign(Gtk.Align.START)
@@ -3882,10 +3882,18 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 self.open_external_files([mid_path])
                 self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev})", timeout=5)
                 if also_sheet_sw.get_active():
+                    auto_layout = None
+                    if mode_val == "muscriptor_solo":
+                        s_inst = solo_inst_specs[int(solo_inst_dd.get_selected())][1]
+                        if s_inst in ("acoustic_guitar", "clean_guitar", "distorted_guitar"):
+                            auto_layout = "guitar-tab"
+                        elif s_inst == "bass":
+                            auto_layout = "bass-tab"
                     self._open_sheet_pdf_dialog(
                         midi_path=mid_path,
                         audio_path=audio_p,
                         auto_start=True,
+                        default_layout=auto_layout,
                     )
 
             def on_fail(err: str) -> None:
@@ -3915,12 +3923,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         dlg.set_child(outer_box)
         dlg.present(self)
 
-    # ------------------------------------------------------------------ Human-Playable Sheet PDF
+    # ------------------------------------------------------------------ Human-Playable Sheet PDF & Guitar TAB
     def _open_sheet_pdf_dialog(
         self,
         midi_path: Optional[str] = None,
         audio_path: Optional[str] = None,
         auto_start: bool = False,
+        default_layout: Optional[str] = None,
     ) -> None:
         if not os.path.isfile(SHEET_WORKER):
             self._toast("Sheet Engraver worker not found")
@@ -3941,8 +3950,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             return
 
         init_mid = midi_path or (self._current_midi.filepath if self._current_midi else None)
-        dlg = Adw.Dialog(title="Engrave Human-Playable Sheet Music PDF")
-        dlg.set_content_width(500)
+        dlg = Adw.Dialog(title="Engrave Sheet Music PDF & Guitar TAB")
+        dlg.set_content_width(520)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(18)
@@ -3950,15 +3959,16 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         box.set_margin_start(18)
         box.set_margin_end(18)
 
-        hdr = Gtk.Label(label="LilyPond 2.24.4 + Beat This! Neural Engraving")
+        hdr = Gtk.Label(label="LilyPond 2.24.4 + Beat This! Neural Engraving & TAB")
         hdr.add_css_class("gv-song-title")
         hdr.set_halign(Gtk.Align.START)
         box.append(hdr)
 
+        init_suffix = "_TAB.pdf" if default_layout in ("guitar-tab", "guitar-tab-only", "bass-tab") else "_Sheet.pdf"
         state: Dict[str, Optional[str]] = {
             "midi": init_mid,
             "audio": audio_path,
-            "output": (os.path.splitext(init_mid)[0] + "_Sheet.pdf") if init_mid else None,
+            "output": (os.path.splitext(init_mid)[0] + init_suffix) if init_mid else None,
         }
         proc_holder: Dict[str, Optional[subprocess.Popen]] = {"proc": None}
 
@@ -4042,13 +4052,44 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         layouts = [
             ("Auto (Piano Grand Staff or Full Multi-Instrument)", "auto"),
+            ("Guitar Notation + TAB (6-String Standard + Fretboard)", "guitar-tab"),
+            ("Guitar TAB Only (6-String Fretboard)", "guitar-tab-only"),
+            ("Bass Notation + TAB (4-String / 5-String)", "bass-tab"),
+            ("Full Multi-Instrument Score + Guitar/Bass TAB", "full-score-tab"),
             ("2-Hand Playable Piano Arrangement", "piano-reduction"),
-            ("Full Multi-Instrument Score", "full-score"),
+            ("Full Multi-Instrument Score (Standard Notation)", "full-score"),
         ]
         layout_dd = Gtk.DropDown.new_from_strings([l[0] for l in layouts])
+        if default_layout:
+            for l_idx, (_, l_val) in enumerate(layouts):
+                if l_val == default_layout:
+                    layout_dd.set_selected(l_idx)
+                    break
         box.append(layout_dd)
 
-        def make_toggle(label_txt: str, default_val: bool) -> Gtk.Switch:
+        tunings = [
+            ("Auto (Standard Guitar / 4-Str Bass)", "auto"),
+            ("Standard Guitar (E A D G B e)", "standard"),
+            ("Drop D Guitar (D A D G B e)", "drop_d"),
+            ("Eb / Half-Step Down (Eb Ab Db Gb Bb eb)", "eb_standard"),
+            ("D Standard Guitar (D G C F A d)", "d_standard"),
+            ("DADGAD Acoustic (D A D G A d)", "dadgad"),
+            ("Open G Guitar (D G D G B d)", "open_g"),
+            ("Standard 4-String Bass (E A D G)", "bass_standard"),
+            ("Drop D 4-String Bass (D A D G)", "bass_drop_d"),
+            ("5-String Bass (B E A D G)", "bass_5"),
+        ]
+        tuning_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tuning_lbl = Gtk.Label(label="Tuning")
+        tuning_lbl.add_css_class("gv-slider-label")
+        tuning_lbl.set_halign(Gtk.Align.START)
+        tuning_dd = Gtk.DropDown.new_from_strings([t[0] for t in tunings])
+        tuning_dd.set_hexpand(True)
+        tuning_row.append(tuning_lbl)
+        tuning_row.append(tuning_dd)
+        box.append(tuning_row)
+
+        def make_toggle(label_txt: str, default_val: bool) -> Tuple[Gtk.Box, Gtk.Switch]:
             r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             lbl = Gtk.Label(label=label_txt)
             lbl.add_css_class("gv-slider-label")
@@ -4058,13 +4099,26 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             r.append(lbl)
             r.append(sw)
             box.append(r)
-            return sw
+            return r, sw
 
-        gpu_beats_sw = make_toggle("Beat This! Neural Barline Alignment (Auto GPU/CPU)", True)
-        chords_sw = make_toggle("Chord Symbols Above Staff (Cmaj7, Am...)", True)
-        pedals_sw = make_toggle("Sustain Pedal Markings (Ped. / *)", True)
-        fing_sw = make_toggle("Piano Fingering Numbers (1–5)", False)
-        xml_sw = make_toggle("Also Save Editable MusicXML (.musicxml)", False)
+        _gpu_row, gpu_beats_sw = make_toggle("Beat This! Neural Barline Alignment (Auto GPU/CPU)", True)
+        _chords_row, chords_sw = make_toggle("Chord Symbols Above Staff (Cmaj7, Am...)", True)
+        pedals_row, pedals_sw = make_toggle("Sustain Pedal Markings (Ped. / *)", True)
+        fing_row, fing_sw = make_toggle("Piano Fingering Numbers (1–5)", False)
+        ascii_row, ascii_tab_sw = make_toggle("Also Save Plain-Text ASCII TAB (.txt)", True)
+        _xml_row, xml_sw = make_toggle("Also Save Editable MusicXML (.musicxml)", False)
+
+        def _sync_sheet_layout_ui(*_args: object) -> None:
+            sel_l = layouts[int(layout_dd.get_selected())][1]
+            is_tab = sel_l in ("guitar-tab", "guitar-tab-only", "bass-tab", "full-score-tab")
+            is_pure_tab = sel_l in ("guitar-tab", "guitar-tab-only", "bass-tab")
+            tuning_row.set_visible(is_tab)
+            ascii_row.set_visible(is_tab)
+            pedals_row.set_visible(not is_pure_tab)
+            fing_row.set_visible(not is_pure_tab)
+
+        layout_dd.connect("notify::selected", _sync_sheet_layout_ui)
+        _sync_sheet_layout_ui()
 
         stage_lbl = Gtk.Label(label="Ready")
         stage_lbl.add_css_class("gv-song-meta")
@@ -4101,7 +4155,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             if not mid_p or not os.path.isfile(mid_p):
                 self._toast("Please select or load a MIDI file first")
                 return
-            out_p = state["output"] or (os.path.splitext(mid_p)[0] + "_Sheet.pdf")
+            sel_layout = layouts[int(layout_dd.get_selected())][1]
+            sel_tuning = tunings[int(tuning_dd.get_selected())][1]
+            default_suf = "_TAB.pdf" if sel_layout in ("guitar-tab", "guitar-tab-only", "bass-tab") else "_Sheet.pdf"
+            out_p = state["output"] or (os.path.splitext(mid_p)[0] + default_suf)
             cmd = [
                 _get_ai_python(),
                 SHEET_WORKER,
@@ -4110,7 +4167,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 "--difficulty",
                 diffs[int(diff_dd.get_selected())][1],
                 "--layout",
-                layouts[int(layout_dd.get_selected())][1],
+                sel_layout,
+                "--tuning",
+                sel_tuning,
                 "--gpu-beats" if gpu_beats_sw.get_active() else "--no-gpu-beats",
                 "--chords" if chords_sw.get_active() else "--no-chords",
                 "--pedals" if pedals_sw.get_active() else "--no-pedals",
@@ -4123,14 +4182,20 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 cmd.extend(["--audio", state["audio"]])
             if xml_sw.get_active():
                 cmd.append("--musicxml")
+            if ascii_row.get_visible() and ascii_tab_sw.get_active():
+                cmd.append("--ascii-tab")
 
             run_btn.set_sensitive(False)
             pick_mid_btn.set_sensitive(False)
             pick_out_btn.set_sensitive(False)
+            diff_dd.set_sensitive(False)
+            layout_dd.set_sensitive(False)
+            tuning_dd.set_sensitive(False)
+            ascii_tab_sw.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
             prog_bar.set_fraction(0.05)
-            stage_lbl.set_text("Preparing sheet engraving...")
+            stage_lbl.set_text("Preparing sheet / guitar TAB engraving...")
 
             def worker() -> None:
                 try:
@@ -4180,7 +4245,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 bars = summary.get("bars", 0)
                 key_s = summary.get("key", "")
                 sec = summary.get("elapsed_sec", 0.0)
-                toast = Adw.Toast.new(f"Sheet PDF ready ({bars} bars, {key_s}) in {sec}s")
+                kind_lbl = "Guitar TAB PDF" if summary.get("tuning") else "Sheet PDF"
+                toast = Adw.Toast.new(f"{kind_lbl} ready ({bars} bars, {key_s}) in {sec}s")
                 toast.set_timeout(8)
                 toast.set_button_label("Open PDF")
                 toast.connect("button-clicked", lambda _t: subprocess.Popen(["xdg-open", pdf_p]))
@@ -4190,6 +4256,10 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 run_btn.set_sensitive(True)
                 pick_mid_btn.set_sensitive(True)
                 pick_out_btn.set_sensitive(True)
+                diff_dd.set_sensitive(True)
+                layout_dd.set_sensitive(True)
+                tuning_dd.set_sensitive(True)
+                ascii_tab_sw.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Sheet PDF failed: {err}", timeout=6)
 
@@ -4197,7 +4267,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         cancel_btn.connect("clicked", on_cancel)
         run_btn.connect("clicked", on_run)
-        dlg.set_child(outer_box)
+        dlg.set_child(box)
         dlg.present(self)
         if auto_start and init_mid:
             GLib.idle_add(on_run)

@@ -17,7 +17,7 @@
   <releases>
     <release version="4.0.0" date="2026-12-07">
       <description>
-        <p>Major AI breakthrough release: Studio Ultra full-song Audio-to-MIDI engine combining clean full-mix Dettato v2 (Transcriber + EvidenceRepairer + 44.1 kHz DrumTranscriber) with BS-RoFormer-SW 6-stem physical STFT harmonic ownership routing, novelty-checked Surgical Bass and Climax-Guitar boosters, automatic Distorted/Clean/Acoustic Guitar classification, Beat This! bar-line alignment, zero-HF-token default workflow, MuScriptor 1.3B hybrid union decoding with electric_piano leak fixes and 11 universal genres, bar_offset velocity/timing sync fix, and a redesigned scrollable AI Studio dialog.</p>
+        <p>Major AI breakthrough release: Studio Ultra full-song Audio-to-MIDI engine combining clean full-mix Dettato v2 (Transcriber + EvidenceRepairer + 44.1 kHz DrumTranscriber) with BS-RoFormer-SW 6-stem physical STFT harmonic ownership routing, novelty-checked Surgical Bass and Climax-Guitar boosters, automatic Distorted/Clean/Acoustic Guitar classification, Beat This! bar-line alignment, zero-HF-token default workflow, Native Guitar &amp; Bass Tablature (Viterbi fretboard optimizer, 9 tunings, LilyPond TabStaff PDF, ASCII .txt TAB, MusicXML string/fret tags), MuScriptor 1.3B hybrid union decoding with electric_piano leak fixes and 11 universal genres, bar_offset velocity/timing sync fix, and a redesigned scrollable AI Studio dialog.</p>
       </description>
     </release>
     <release version="3.0.0" date="2026-12-06">

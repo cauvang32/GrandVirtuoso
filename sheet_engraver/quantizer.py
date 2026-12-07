@@ -32,6 +32,8 @@ class LilyItem:
     dynamic: Optional[str] = None
     pedal: Optional[str] = None
     fingerings: Optional[List[int]] = None
+    tab_strings: Optional[List[int]] = None
+    tab_frets: Optional[List[int]] = None
 
 
 @dataclass

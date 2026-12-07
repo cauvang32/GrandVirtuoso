@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from .beat_tracker import BeatGrid
+from .guitar_tab import TabTuning
 from .playability import DifficultyConfig, compute_chord_fingerings
 from .quantizer import LilyItem, MeasureVoices
 from .theory import KeyInfo, midi_to_lily_pitch
@@ -48,6 +49,9 @@ class StaffSpec:
     measures: List[MeasureVoices]
     is_right_hand: bool = True
     is_piano_part: bool = False
+    tab_tuning: Optional[TabTuning] = None
+    show_tab: bool = False
+    tab_only: bool = False
 
 
 def _sanitize_ly_str(s: str) -> str:
@@ -148,7 +152,7 @@ def _sanitize_ties(measures: List[MeasureVoices]) -> None:
     clean_stream(lambda m: m.voice2)
 
 
-def _format_item(it: LilyItem, use_flats: bool, hide_rests: bool = False) -> str:
+def _format_item(it: LilyItem, use_flats: bool, hide_rests: bool = False, emit_strings: bool = False) -> str:
     if it.is_rest:
         if hide_rests:
             return f"s{it.dur_token}"
@@ -158,12 +162,15 @@ def _format_item(it: LilyItem, use_flats: bool, hide_rests: bool = False) -> str
 
     if len(it.pitches) == 1:
         p_str = midi_to_lily_pitch(it.pitches[0], use_flats)
+        s_str = f"\\{it.tab_strings[0]}" if (emit_strings and it.tab_strings and len(it.tab_strings) == 1) else ""
         f_str = f"-{it.fingerings[0]}" if (it.fingerings and len(it.fingerings) == 1) else ""
-        tok = f"{p_str}{it.dur_token}{f_str}"
+        tok = f"{p_str}{it.dur_token}{s_str}{f_str}"
     else:
         parts = []
         for idx, p in enumerate(it.pitches):
             ps = midi_to_lily_pitch(p, use_flats)
+            if emit_strings and it.tab_strings and idx < len(it.tab_strings):
+                ps += f"\\{it.tab_strings[idx]}"
             if it.fingerings and idx < len(it.fingerings):
                 ps += f"-{it.fingerings[idx]}"
             parts.append(ps)
@@ -178,17 +185,23 @@ def _format_item(it: LilyItem, use_flats: bool, hide_rests: bool = False) -> str
     return tok
 
 
-def _render_staff_music(measures: List[MeasureVoices], use_flats: bool) -> str:
+def _render_staff_music(
+    measures: List[MeasureVoices],
+    use_flats: bool,
+    is_tab: bool = False,
+    emit_strings: bool = False,
+) -> str:
     lines: List[str] = []
+    voice2_ctx = "TabVoice" if is_tab else "Voice"
     for m in measures:
         if m.voice2 is None:
-            v1_str = " ".join(_format_item(it, use_flats) for it in m.voice1)
+            v1_str = " ".join(_format_item(it, use_flats, emit_strings=emit_strings) for it in m.voice1)
             lines.append(f"  {v1_str} | % bar {m.measure_idx + 1}")
         else:
-            v1_str = " ".join(_format_item(it, use_flats) for it in m.voice1)
-            v2_str = " ".join(_format_item(it, use_flats, hide_rests=True) for it in m.voice2)
+            v1_str = " ".join(_format_item(it, use_flats, emit_strings=emit_strings) for it in m.voice1)
+            v2_str = " ".join(_format_item(it, use_flats, hide_rests=True, emit_strings=emit_strings) for it in m.voice2)
             lines.append(
-                f"  << {{ \\voiceOne {v1_str} }} \\new Voice {{ \\voiceTwo {v2_str} }} >> \\oneVoice | % bar {m.measure_idx + 1}"
+                f"  << {{ \\voiceOne {v1_str} }} \\new {voice2_ctx} {{ \\voiceTwo {v2_str} }} >> \\oneVoice | % bar {m.measure_idx + 1}"
             )
     return "\n".join(lines)
 
@@ -296,14 +309,38 @@ def generate_lilypond_source(
             + "\n  >>"
         )
 
+    tab_setup = (
+        f"  \\time {beat_grid.time_sig_num}/{beat_grid.time_sig_den}\n"
+        f"  \\tempo 4 = {bpm_int}\n"
+    )
     for st in other_staves:
         s_name = _sanitize_ly_str(st.name)
         s_short = _sanitize_ly_str(st.short_name)
-        body = _render_staff_music(st.measures, key_info.use_flats)
-        score_parts.append(
-            f'  \\new Staff \\with {{\n    instrumentName = "{s_name}"\n    shortInstrumentName = "{s_short}"\n  }} {{\n'
-            f'    \\clef {st.clef}\n{global_setup}{body}\n    \\bar "|."\n  }}'
-        )
+        if st.show_tab and st.tab_tuning is not None:
+            tuning_decl = f"\\stringTuning <{st.tab_tuning.lily_string_tuning}>"
+            tab_body = _render_staff_music(st.measures, key_info.use_flats, is_tab=True, emit_strings=True)
+            if st.tab_only:
+                score_parts.append(
+                    f'  \\new TabStaff \\with {{\n    instrumentName = "{s_name}"\n    shortInstrumentName = "{s_short}"\n'
+                    f'    stringTunings = {tuning_decl}\n    \\tabFullNotation\n  }} {{\n'
+                    f'    \\clef moderntab\n{tab_setup}{tab_body}\n    \\bar "|."\n  }}'
+                )
+            else:
+                staff_body = _render_staff_music(st.measures, key_info.use_flats, is_tab=False, emit_strings=True)
+                score_parts.append(
+                    f'  \\new StaffGroup <<\n'
+                    f'    \\new Staff \\with {{\n      instrumentName = "{s_name}"\n      shortInstrumentName = "{s_short}"\n    }} {{\n'
+                    f'      \\omit StringNumber\n      \\clef {st.clef}\n{global_setup}{staff_body}\n      \\bar "|."\n    }}\n'
+                    f'    \\new TabStaff \\with {{\n      stringTunings = {tuning_decl}\n      \\tabFullNotation\n    }} {{\n'
+                    f'      \\clef moderntab\n{tab_setup}{tab_body}\n      \\bar "|."\n    }}\n'
+                    f'  >>'
+                )
+        else:
+            body = _render_staff_music(st.measures, key_info.use_flats)
+            score_parts.append(
+                f'  \\new Staff \\with {{\n    instrumentName = "{s_name}"\n    shortInstrumentName = "{s_short}"\n  }} {{\n'
+                f'    \\clef {st.clef}\n{global_setup}{body}\n    \\bar "|."\n  }}'
+            )
 
     score_block = (
         "\\score {\n  <<\n"
@@ -351,6 +388,7 @@ def export_musicxml(
     out_xml_path: str,
 ) -> str:
     """Export quantized playable score to editable MusicXML via music21."""
+    from music21 import articulations as m21_art
     from music21 import chord as m21_chord
     from music21 import clef as m21_clef
     from music21 import key as m21_key
@@ -390,6 +428,9 @@ def export_musicxml(
                         prev_tied = False
                     elif len(it.pitches) == 1:
                         n = m21_note.Note(it.pitches[0], quarterLength=qlen)
+                        if it.tab_strings and it.tab_frets:
+                            n.articulations.append(m21_art.StringIndication(int(it.tab_strings[0])))
+                            n.articulations.append(m21_art.FretIndication(int(it.tab_frets[0])))
                         if prev_tied and it.is_tied:
                             n.tie = tie.Tie("continue")
                         elif prev_tied:
@@ -399,7 +440,16 @@ def export_musicxml(
                         container.append(n)
                         prev_tied = it.is_tied
                     else:
-                        c = m21_chord.Chord(it.pitches, quarterLength=qlen)
+                        if it.tab_strings and it.tab_frets and len(it.tab_strings) == len(it.pitches):
+                            c_notes = []
+                            for idx_p, p in enumerate(it.pitches):
+                                cn = m21_note.Note(p, quarterLength=qlen)
+                                cn.articulations.append(m21_art.StringIndication(int(it.tab_strings[idx_p])))
+                                cn.articulations.append(m21_art.FretIndication(int(it.tab_frets[idx_p])))
+                                c_notes.append(cn)
+                            c = m21_chord.Chord(c_notes, quarterLength=qlen)
+                        else:
+                            c = m21_chord.Chord(it.pitches, quarterLength=qlen)
                         if prev_tied and it.is_tied:
                             c.tie = tie.Tie("continue")
                         elif prev_tied:

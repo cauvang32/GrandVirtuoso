@@ -32,7 +32,13 @@ Evaluated directly against original `.mp3` mixes across genres:
 - **MuScriptor + YourMT3+ Union Decoding (`ai_transcriber/muscriptor_worker.py`):** Fixed `electric_piano` leakage alongside `acoustic_piano` on `piano_absent` chunks in `_collect_union_guided` and `_recover_missed_instruments`, upgraded `HTDemucs` 6-stem isolation, and added 11 universal genre palettes (`auto`, `vpop`, `edm`, `anime`, `rock`, `orchestra`, `jazz`, `acoustic`, `vietnamese`, `east_asian`, `chiptune`) with automatic 808 sub-bass detection.
 - **`bar_offset` Timing & Velocity Synchronization:** Eliminated subtle STFT/velocity drift so notes lock to the original `.mp3` audio at `0.0s` lag.
 
-### 4. Redesigned AI Studio Dialog & 1-Click Runtime Installer
+### 4. Native Guitar & Bass Tablature (TAB PDF + ASCII `.txt` + MusicXML)
+- **Viterbi Fretboard Hand-Position Optimizer (`sheet_engraver/guitar_tab.py`):** Minimizes left-hand neck jumps across phrases, enforces playable 4-fret hand spans (`5` on Virtuoso), prevents string collisions in chords, and preserves tied `(string, fret)` continuity across barlines.
+- **9 Built-in Guitar & Bass Tunings:** Standard Guitar (`E A D G B e`), Drop D (`D A D G B e`), Eb Half-Step Down, D Standard, `DADGAD`, Open G, 4-String Standard & Drop-D Bass, and 5-String Bass (`B E A D G`).
+- **Four Output Formats:** Vector **LilyPond `\new TabStaff`** PDF (`guitar-tab`, `guitar-tab-only`, `bass-tab`, `full-score-tab`), fixed-width **Plain-Text ASCII TAB (`_TAB.txt`)**, and MusicXML with **`<string>` / `<fret>`** technical annotations compatible with MuseScore, TuxGuitar, and Guitar Pro.
+- **1-Click Guitar Recording → Guitar TAB:** Transcribing solo guitar or bass with **`Also generate Sheet Music / Guitar TAB PDF`** automatically launches Guitar/Bass TAB engraving.
+
+### 5. Redesigned AI Studio Dialog & 1-Click Runtime Installer
 - **Clean Default Surface:** `Full Song — Studio Ultra (BS-RoFormer 6-Stem + Dettato v2)` is now selected first (`index 0`), with Hugging Face license/token rows hidden unless MuScriptor 1.3B is chosen.
 - **Scrollable Collapsible `Advanced Settings`:** Starts collapsed with zero text truncation/ellipsization when expanded, and adds a new **`Include Vocals`** toggle.
 - **Updated Setup Manager (`grandvirtuoso/asset_manager.py`):** 1-click runtime installation now provisions `muscriptor`, `dettato`, and `bs-roformer-infer` together with CUDA 12.4 / CPU auto-detection.

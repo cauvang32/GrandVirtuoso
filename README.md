@@ -164,8 +164,8 @@ chmod +x GrandVirtuoso-Linux-x86_64.AppImage
 - **Solo Piano & Dual-AI Ensemble (`--mode solo`, `--mode ensemble`)**: **Transkun v2** + **ByteDance High-Resolution Piano CRNN** consensus with sustain pedal (`CC64`) capture.
 - **Cover / Arrange to Instruments (`--mode target`)**: `YourMT3+` MoE remixing onto 18 instruments or full-song Grand Piano Cover arrangement (`--arrange`).
 
-### Sheet Music PDF Studio & AI OMR (`sheet_engraver/`, `pdf_omr/`)
-- **MIDI → Playable Sheet Music PDF**: Powered by **CPJKU Beat This!** beat alignment + **LilyPond 2.24.4** with Standard / Easy / Virtuoso difficulty profiles, fingerings, dynamics, pedals, and editable MusicXML export.
+### Sheet Music PDF, Guitar TAB & AI OMR (`sheet_engraver/`, `pdf_omr/`)
+- **MIDI → Playable Sheet Music PDF & Native Guitar/Bass TAB**: Powered by **CPJKU Beat This!** beat alignment + **LilyPond 2.24.4** with Standard / Easy / Virtuoso difficulty profiles, fingerings, dynamics, pedals, and editable MusicXML export. Includes a **Viterbi Fretboard Hand-Position Optimizer** (`sheet_engraver/guitar_tab.py`) generating **6-String Guitar Notation + TAB**, **TAB Only**, **4-String / 5-String Bass TAB**, and **Full-Score + Guitar/Bass TAB** PDFs across **9 Tunings** (Standard, Drop D, Eb, D Standard, DADGAD, Open G, 4/5-String Bass), plus plain-text **ASCII TAB (`.txt`)** and MusicXML `<string>`/`<fret>` technical tags.
 - **PDF / Photo Sheet Music → MIDI (`HOMR 0.7.1`)**: Extracts printed tempo markings, Major/Minor key signatures, and time signatures at 300 DPI over ONNX Runtime GPU/CPU, outputting bar-locked MIDI + `.musicxml`.
 
 ### Recommended Studio Rig Presets
@@ -186,7 +186,7 @@ chmod +x GrandVirtuoso-Linux-x86_64.AppImage
 ### GUI Workflow
 - **Play & Arrange MIDI:** Drag & drop any `.mid` / `.midi` file onto the window (or use the **`Recent`** / **`Folders`** sidebar). Mix tracks, swap GM instruments, solo/mute channels, or export individual stems for FL Studio.
 - **Transcribe MP3 / Audio → MIDI:** Click **`Studio Tools ▾ → AI MP3 / Audio → MIDI...`** (or drop an `.mp3`/`.wav`/`.flac`/`.ogg`/`.m4a` file), leave **`Studio Ultra`** selected for maximum full-song accuracy, expand **`Advanced Settings`** if you want to enable **`Include Vocals`**, change genre palette, or adjust cleanup, and click **`Transcribe Audio`**.
-- **PDF Sheet ↔ MIDI:** Use **`Studio Tools ▾ → AI PDF Sheet → MIDI...`** or **`Engrave Sheet Music PDF...`**.
+- **PDF Sheet / Guitar TAB ↔ MIDI:** Use **`Studio Tools ▾ → AI PDF Sheet → MIDI...`** or **`Engrave Sheet Music PDF & Guitar TAB...`**, or toggle **`Also generate Sheet Music / Guitar TAB PDF`** directly inside the AI Audio-to-MIDI Studio dialog for 1-click **Guitar Recording → Guitar TAB PDF + `.txt`**.
 - **Render Studio Audio:** Click **`Studio Tools ▾ → Export Studio Audio (WAV / FLAC / MP3)...`**.
 
 ### Keyboard Shortcuts
@@ -217,9 +217,11 @@ chmod +x GrandVirtuoso-Linux-x86_64.AppImage
 grandvirtuoso-ai song.mp3 piano_solo.mid --mode solo --device auto
 grandvirtuoso-ai song.mp3 piano_cover.mid --mode target --instruments piano --arrange --device auto
 
-# 4. PDF Sheet Music <-> MIDI
+# 4. PDF Sheet Music & Guitar/Bass TAB <-> MIDI
 grandvirtuoso-omr sheet.pdf sheet_OMR.mid --musicxml --device auto
 grandvirtuoso-sheet song.mid song_Sheet.pdf --audio song.mp3 --difficulty standard --musicxml
+grandvirtuoso-sheet guitar.mid guitar_TAB.pdf --layout guitar-tab --tuning standard --ascii-tab --musicxml
+grandvirtuoso-sheet song.mid band_TAB.pdf --layout full-score-tab --tuning drop_d --ascii-tab
 ```
 
 ---

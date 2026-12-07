@@ -18,6 +18,13 @@ if PROJECT_ROOT not in sys.path:
 from ai_transcriber.postprocess import NoteEvent, PedalEvent, clean_notes  # noqa: E402
 from grandvirtuoso.midi_parser import ParsedMidi, parse_midi  # noqa: E402
 from sheet_engraver.beat_tracker import build_beat_grid  # noqa: E402
+from sheet_engraver.guitar_tab import (  # noqa: E402
+    TAB_TUNINGS,
+    assign_tab_positions,
+    export_ascii_tab,
+    prepare_fretted_notes,
+    resolve_tuning,
+)
 from sheet_engraver.lilypond_gen import (  # noqa: E402
     StaffSpec,
     compile_lilypond_to_pdf,
@@ -69,17 +76,27 @@ def _short_inst_name(name: str) -> str:
     return words[0][:4] + "."
 
 
+def _is_guitar_track(track) -> bool:
+    return (24 <= track.program <= 31) or ("guitar" in track.name.lower())
+
+
+def _is_bass_track(track) -> bool:
+    return (32 <= track.program <= 39) or ("bass" in track.name.lower())
+
+
 def generate_sheet_pdf(
     input_midi: str,
     output_pdf: Optional[str] = None,
     audio_path: Optional[str] = None,
     difficulty: str = "standard",
     layout: str = "auto",
+    tuning: str = "auto",
     use_gpu_beats: bool = True,
     show_chords: bool = True,
     show_pedals: bool = True,
     show_fingerings: bool = False,
     save_musicxml: bool = False,
+    save_ascii_tab: bool = False,
     title: Optional[str] = None,
     device: str = "auto",
     json_progress: bool = False,
@@ -89,7 +106,8 @@ def generate_sheet_pdf(
         raise FileNotFoundError(f"MIDI file not found: {input_midi}")
 
     if not output_pdf:
-        output_pdf = os.path.splitext(input_midi)[0] + "_Sheet.pdf"
+        suffix = "_TAB.pdf" if layout in ("guitar-tab", "guitar-tab-only", "bass-tab") else "_Sheet.pdf"
+        output_pdf = os.path.splitext(input_midi)[0] + suffix
 
     cfg = DIFFICULTIES.get(difficulty, DIFFICULTIES["standard"])
     _emit(json_progress, 0.08, f"Parsing MIDI ({os.path.basename(input_midi)})...")
@@ -113,7 +131,7 @@ def generate_sheet_pdf(
     num_bars = max(1, int(math.ceil(max_beat / float(beat_grid.time_sig_num))))
     max_tick = num_bars * beat_grid.time_sig_num * cfg.grid_div
 
-    # Decide layout: piano-reduction vs multi-instrument full-score
+    # Decide layout: piano-reduction vs multi-instrument full-score vs TAB
     non_drum_tracks = [t for t in parsed.tracks if t.channel != 9]
     has_non_piano = any(t.program > 5 for t in non_drum_tracks)
     resolved_layout = layout
@@ -125,8 +143,48 @@ def generate_sheet_pdf(
     pedals_by_tick = extract_pedals_by_tick(pedals, beat_grid, cfg.grid_div, max_tick) if pedals else None
     dynamics_by_tick = extract_dynamics_by_tick(melodic_notes, beat_grid, cfg.grid_div)
 
-    _emit(json_progress, 0.56, "Optimizing human hand spans & clean rhythms...")
-    if resolved_layout == "piano-reduction":
+    _emit(json_progress, 0.56, "Optimizing human hand spans, fretboard positions & rhythms...")
+    if resolved_layout in ("guitar-tab", "guitar-tab-only"):
+        gtr_trks = [t for t in non_drum_tracks if _is_guitar_track(t)]
+        if gtr_trks:
+            gtr_ids = {t.index for t in gtr_trks}
+            raw_g = [NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in parsed.notes if n.track in gtr_ids]
+            disp_name = gtr_trks[0].name if len(gtr_trks) == 1 and not gtr_trks[0].name.startswith("Track ") else "Guitar"
+        else:
+            raw_g = list(melodic_notes)
+            disp_name = "Guitar"
+        tab_tun = resolve_tuning(tuning, is_bass=False)
+        g_notes = clean_notes(prepare_fretted_notes(raw_g, beat_grid, cfg, tab_tun), clean_level="balanced")
+        g_meas = quantize_staff_to_measures(g_notes, beat_grid, cfg, num_bars, is_right_hand=True)
+        assign_tab_positions(g_meas, tab_tun, cfg, beats_per_bar=beat_grid.time_sig_num)
+        staves.append(
+            StaffSpec(
+                disp_name, "Gtr.", "treble_8", g_meas,
+                is_right_hand=True, is_piano_part=False,
+                tab_tuning=tab_tun, show_tab=True, tab_only=(resolved_layout == "guitar-tab-only"),
+            )
+        )
+    elif resolved_layout == "bass-tab":
+        bass_trks = [t for t in non_drum_tracks if _is_bass_track(t)]
+        if bass_trks:
+            bass_ids = {t.index for t in bass_trks}
+            raw_b = [NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in parsed.notes if n.track in bass_ids]
+            disp_name = bass_trks[0].name if len(bass_trks) == 1 and not bass_trks[0].name.startswith("Track ") else "Electric Bass"
+        else:
+            raw_b = list(melodic_notes)
+            disp_name = "Electric Bass"
+        tab_tun = resolve_tuning(tuning, is_bass=True)
+        b_notes = clean_notes(prepare_fretted_notes(raw_b, beat_grid, cfg, tab_tun), clean_level="balanced")
+        b_meas = quantize_staff_to_measures(b_notes, beat_grid, cfg, num_bars, is_right_hand=False)
+        assign_tab_positions(b_meas, tab_tun, cfg, beats_per_bar=beat_grid.time_sig_num)
+        staves.append(
+            StaffSpec(
+                disp_name, "Bass", "bass_8", b_meas,
+                is_right_hand=False, is_piano_part=False,
+                tab_tuning=tab_tun, show_tab=True, tab_only=False,
+            )
+        )
+    elif resolved_layout == "piano-reduction":
         # Check if source already has piano-only tracks vs multi-instrument reduction
         if has_non_piano:
             rh_notes, lh_notes = reduce_to_playable_piano(melodic_notes, beat_grid, cfg)
@@ -156,7 +214,7 @@ def generate_sheet_pdf(
         staves.append(StaffSpec("Right Hand", "RH", "treble", rh_meas, is_right_hand=True, is_piano_part=True))
         staves.append(StaffSpec("Left Hand", "LH", "bass", lh_meas, is_right_hand=False, is_piano_part=True))
     else:
-        # Full Score: combine piano tracks into a PianoStaff, and keep each non-piano track on its own staff
+        # Full Score (or Full Score + Guitar/Bass TAB): combine piano tracks into PianoStaff + keep each non-piano track
         piano_trk_ids = {t.index for t in non_drum_tracks if t.program <= 5}
         if piano_trk_ids:
             p_notes = [NoteEvent(n.start, n.end, n.pitch, n.velocity) for n in parsed.notes if n.track in piano_trk_ids]
@@ -183,6 +241,7 @@ def generate_sheet_pdf(
             if n.channel != 9 and n.track not in piano_trk_ids:
                 by_trk[n.track].append(NoteEvent(n.start, n.end, n.pitch, n.velocity))
 
+        include_tabs = resolved_layout == "full-score-tab"
         for t in non_drum_tracks:
             if t.index in piano_trk_ids:
                 continue
@@ -191,10 +250,26 @@ def generate_sheet_pdf(
                 continue
             disp_name = t.name if not t.name.startswith("Track ") else t.instrument_name
             clef = _pick_clef_for_notes(t_notes, t.program)
-            meas = quantize_staff_to_measures(t_notes, beat_grid, cfg, num_bars, is_right_hand=("treble" in clef))
-            staves.append(
-                StaffSpec(disp_name, _short_inst_name(disp_name), clef, meas, is_right_hand=("treble" in clef), is_piano_part=False)
-            )
+            is_gtr = _is_guitar_track(t)
+            is_bas = _is_bass_track(t)
+            if include_tabs and (is_gtr or is_bas):
+                use_tun_key = tuning if (tuning != "auto" and tuning.startswith("bass_") == is_bas) else "auto"
+                t_tun = resolve_tuning(use_tun_key, is_bass=is_bas)
+                t_notes = clean_notes(prepare_fretted_notes(t_notes, beat_grid, cfg, t_tun), clean_level="balanced")
+                meas = quantize_staff_to_measures(t_notes, beat_grid, cfg, num_bars, is_right_hand=(not is_bas))
+                assign_tab_positions(meas, t_tun, cfg, beats_per_bar=beat_grid.time_sig_num)
+                staves.append(
+                    StaffSpec(
+                        disp_name, _short_inst_name(disp_name), clef, meas,
+                        is_right_hand=("treble" in clef), is_piano_part=False,
+                        tab_tuning=t_tun, show_tab=True, tab_only=False,
+                    )
+                )
+            else:
+                meas = quantize_staff_to_measures(t_notes, beat_grid, cfg, num_bars, is_right_hand=("treble" in clef))
+                staves.append(
+                    StaffSpec(disp_name, _short_inst_name(disp_name), clef, meas, is_right_hand=("treble" in clef), is_piano_part=False)
+                )
 
     chords_by_bar = (
         detect_chords_by_bar(melodic_notes, beat_grid.sec_to_beat, beat_grid.time_sig_num, num_bars, key_info)
@@ -206,9 +281,11 @@ def generate_sheet_pdf(
     num_bars, chords_by_bar = strip_trailing_silence(staves, chords_by_bar)
 
     score_title = title or parsed.title
+    tab_staves = [st for st in staves if st.show_tab and st.tab_tuning is not None]
+    tuning_sub = f"{tab_staves[0].tab_tuning.display_name}  •  " if tab_staves else ""
     subtitle = (
         f"{key_info.display_name}  •  {beat_grid.time_sig_num}/{beat_grid.time_sig_den}  •  "
-        f"{cfg.name}  •  Beat Grid: {beat_grid.source}"
+        f"{tuning_sub}{cfg.name}  •  Beat Grid: {beat_grid.source}"
     )
 
     _emit(json_progress, 0.76, "Engraving vector PDF with LilyPond 2.24.4...")
@@ -228,9 +305,26 @@ def generate_sheet_pdf(
 
     xml_out = None
     if save_musicxml:
-        _emit(json_progress, 0.90, "Exporting editable MusicXML...")
+        _emit(json_progress, 0.88, "Exporting editable MusicXML...")
         xml_path = os.path.splitext(pdf_out)[0] + ".musicxml"
         xml_out = export_musicxml(score_title, key_info, beat_grid, staves, cfg, xml_path)
+
+    ascii_out = None
+    if save_ascii_tab and tab_staves:
+        _emit(json_progress, 0.94, "Exporting plain-text ASCII TAB (.txt)...")
+        txt_path = os.path.splitext(pdf_out)[0] + "_TAB.txt"
+        for idx_t, st_t in enumerate(tab_staves):
+            ascii_out = export_ascii_tab(
+                title=f"{score_title} ({st_t.name})",
+                key_name=key_info.display_name,
+                beat_grid=beat_grid,
+                tuning=st_t.tab_tuning,
+                measures=st_t.measures,
+                cfg=cfg,
+                out_txt_path=txt_path,
+                chords_by_bar=chords_by_bar,
+                append=(idx_t > 0),
+            )
 
     elapsed = time.perf_counter() - t0
     summary = {
@@ -238,6 +332,7 @@ def generate_sheet_pdf(
         "progress": 1.0,
         "output_pdf": pdf_out,
         "output_musicxml": xml_out,
+        "output_ascii_tab": ascii_out,
         "bars": num_bars,
         "key": key_info.display_name,
         "time_sig": f"{beat_grid.time_sig_num}/{beat_grid.time_sig_den}",
@@ -245,6 +340,7 @@ def generate_sheet_pdf(
         "beat_source": beat_grid.source,
         "difficulty": cfg.name,
         "layout": resolved_layout,
+        "tuning": tab_staves[0].tab_tuning.key if tab_staves else None,
         "elapsed_sec": round(elapsed, 2),
     }
     if json_progress:
@@ -267,7 +363,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("output_pdf", nargs="?", help="Output PDF path (.pdf)")
     parser.add_argument("--audio", default=None, help="Optional source audio for Beat This! neural barline alignment")
     parser.add_argument("--difficulty", choices=["standard", "easy", "virtuoso"], default="standard")
-    parser.add_argument("--layout", choices=["auto", "piano-reduction", "full-score"], default="auto")
+    parser.add_argument(
+        "--layout",
+        choices=["auto", "piano-reduction", "full-score", "full-score-tab", "guitar-tab", "guitar-tab-only", "bass-tab"],
+        default="auto",
+    )
+    parser.add_argument("--tuning", choices=["auto"] + list(TAB_TUNINGS.keys()), default="auto")
     parser.add_argument("--gpu-beats", dest="gpu_beats", action="store_true", default=True)
     parser.add_argument("--no-gpu-beats", dest="gpu_beats", action="store_false")
     parser.add_argument("--chords", dest="chords", action="store_true", default=True)
@@ -277,6 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--fingerings", dest="fingerings", action="store_true", default=False)
     parser.add_argument("--no-fingerings", dest="fingerings", action="store_false")
     parser.add_argument("--musicxml", action="store_true", default=False)
+    parser.add_argument("--ascii-tab", action="store_true", default=False)
     parser.add_argument("--title", default=None)
     parser.add_argument(
         "--device",
@@ -293,11 +395,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             audio_path=args.audio,
             difficulty=args.difficulty,
             layout=args.layout,
+            tuning=args.tuning,
             use_gpu_beats=args.gpu_beats,
             show_chords=args.chords,
             show_pedals=args.pedals,
             show_fingerings=args.fingerings,
             save_musicxml=args.musicxml,
+            save_ascii_tab=args.ascii_tab,
             title=args.title,
             device=args.device,
             json_progress=args.json_progress,
