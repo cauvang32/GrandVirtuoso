@@ -3183,15 +3183,23 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         choose_in_btn.connect("clicked", on_pick_audio)
         choose_out_btn.connect("clicked", on_pick_out)
 
-        # AI Mode dropdown
+        # AI Mode dropdown + live description
         modes = [
-            ("Full Song — MuScriptor 1.3B (Next-Gen Multi-Instrument AI)", "muscriptor_full"),
-            ("Solo Piano — Transkun v2 Transformer (Best for Solo Piano)", "solo"),
-            ("Solo Other Instrument — MuScriptor 1.3B (Guitar / Violin / Sax / Any)", "muscriptor_solo"),
-            ("Full Song → Cover / Target Instrument(s) (YourMT3+ / Arranger)", "target"),
-            ("Ultra-Accurate Solo Piano Ensemble (Transkun v2 + ByteDance)", "ensemble"),
-            ("Full Song → All Instruments (HTDemucs + YourMT3+ MoE)", "multi"),
+            ("Full Song — Multi-Instrument (MuScriptor 1.3B)", "muscriptor_full"),
+            ("Solo Piano — Studio Accuracy (Transkun v2)", "solo"),
+            ("Solo Instrument — Guitar / Violin / Wind (MuScriptor 1.3B)", "muscriptor_solo"),
+            ("Cover / Arrange to Instruments (YourMT3+)", "target"),
+            ("Solo Piano Ensemble (Transkun + ByteDance)", "ensemble"),
+            ("Legacy Full Song (HTDemucs + YourMT3+)", "multi"),
         ]
+        mode_hints = {
+            "muscriptor_full": "Best open-source full-mix AI (~50–65% typical on dense mixes; great editable draft for FL Lanes).",
+            "solo": "Studio-grade accuracy (~95%+) specifically for solo piano audio.",
+            "muscriptor_solo": "Best for isolated single-instrument recordings (guitar, violin, flute, bass, vocals).",
+            "target": "Extract or re-arrange a song onto selected target instruments.",
+            "ensemble": "Dual-model voting (Transkun + ByteDance) for challenging solo piano passages.",
+            "multi": "Alternative HTDemucs + YourMT3+ multi-instrument pipeline.",
+        }
         mode_lbl = Gtk.Label(label="AI MODEL PIPELINE")
         mode_lbl.add_css_class("gv-section-label")
         mode_lbl.set_halign(Gtk.Align.START)
@@ -3199,129 +3207,20 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mode_dd = Gtk.DropDown.new_from_strings([m[0] for m in modes])
         box.append(mode_dd)
 
-        # MuScriptor 1.3B Options & Gated Hugging Face Token Panel
-        muscriptor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        muscriptor_box.add_css_class("gv-track-card")
+        mode_hint_lbl = Gtk.Label(label=mode_hints["muscriptor_full"])
+        mode_hint_lbl.add_css_class("dim-label")
+        mode_hint_lbl.add_css_class("gv-song-meta")
+        mode_hint_lbl.set_halign(Gtk.Align.START)
+        mode_hint_lbl.set_xalign(0.0)
+        mode_hint_lbl.set_wrap(True)
+        mode_hint_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        box.append(mode_hint_lbl)
 
-        mus_size_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_size_lbl = Gtk.Label(label="MuScriptor Model Size")
-        mus_size_lbl.add_css_class("gv-slider-label")
-        mus_size_lbl.set_hexpand(True)
-        mus_size_lbl.set_halign(Gtk.Align.START)
-        mus_sizes = [
-            ("Large (1.3B — Highest Accuracy)", "large"),
-            ("Medium (300M — Balanced)", "medium"),
-            ("Small (100M — Fastest / CPU)", "small"),
-        ]
-        mus_size_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_sizes])
-        mus_size_row.append(mus_size_lbl)
-        mus_size_row.append(mus_size_dd)
-        muscriptor_box.append(mus_size_row)
-
-        mus_quant_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_quant_lbl = Gtk.Label(label="Precision / VRAM")
-        mus_quant_lbl.add_css_class("gv-slider-label")
-        mus_quant_lbl.set_hexpand(True)
-        mus_quant_lbl.set_halign(Gtk.Align.START)
-        mus_quant_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_quants = [
-            ("Auto — FP16 if VRAM allows, else INT8/INT4 (Recommended)", "auto"),
-            ("FP16 Half Precision (~3.4 GB • Fastest)", "fp16"),
-            ("INT8 Weight-Only (~2.1 GB • Low VRAM)", "int8"),
-            ("INT4 Weight-Only (~1.5 GB • Ultra-Low VRAM)", "int4"),
-        ]
-        mus_quant_dd = Gtk.DropDown.new_from_strings([q[0] for q in mus_quants])
-        mus_quant_dd.set_hexpand(True)
-        mus_quant_row.append(mus_quant_lbl)
-        mus_quant_row.append(mus_quant_dd)
-        muscriptor_box.append(mus_quant_row)
-
-        mus_stem_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_stem_lbl = Gtk.Label(label="Stem Separation")
-        mus_stem_lbl.add_css_class("gv-slider-label")
-        mus_stem_lbl.set_halign(Gtk.Align.START)
-        mus_stem_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_stems = [
-            ("Clean Instrumental — Remove Vocals Only (Recommended, Coherent Mix)", "auto"),
-            ("Off — Direct Raw Audio (Best for Pure Instrumental / Solo)", "off"),
-            ("6-Stem Split — Separate Stems (Experimental)", "6stem"),
-        ]
-        mus_stem_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_stems])
-        mus_stem_dd.set_hexpand(True)
-        mus_stem_row.append(mus_stem_lbl)
-        mus_stem_row.append(mus_stem_dd)
-        muscriptor_box.append(mus_stem_row)
-
-        mus_style_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_style_lbl = Gtk.Label(label="Genre / Palette")
-        mus_style_lbl.add_css_class("gv-slider-label")
-        mus_style_lbl.set_halign(Gtk.Align.START)
-        mus_style_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_styles = [
-            ("Auto — Natural Multi-Instrument (Recommended)", "auto"),
-            ("Pop / V-Pop / K-Pop / Electronic (Synth Pad, Lead, 808)", "vpop"),
-            ("EDM / Synthwave / House (Polysynth, Saw Lead, 808)", "edm"),
-            ("Anime OST / J-Rock / Game BGM (Piano, Rock Guitar, Strings)", "anime"),
-            ("Rock / Metal / Band (Distorted & Clean Guitar, Pick Bass)", "rock"),
-            ("Orchestra / Cinematic / Classical (Strings, Brass, Winds, Harp)", "orchestra"),
-            ("Jazz / Lo-Fi / R&B / Soul (Rhodes EP, Upright Bass, Sax)", "jazz"),
-            ("Acoustic / Ballad / Indie Folk (Steel Guitar, Piano, Cello)", "acoustic"),
-            ("Vietnamese Folk-Pop (Đàn Tranh, Sáo Trúc, Đàn Nhị + Synth)", "vietnamese"),
-            ("East-Asian Traditional (Koto / Guzheng, Erhu, Shamisen, Dizi)", "east_asian"),
-            ("Chiptune / 8-Bit Retro Game (Square, Saw, Synth Bass)", "chiptune"),
-        ]
-        mus_style_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_styles])
-        mus_style_dd.set_hexpand(True)
-        mus_style_row.append(mus_style_lbl)
-        mus_style_row.append(mus_style_dd)
-        muscriptor_box.append(mus_style_row)
-
-        mus_recover_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_recover_lbl = Gtk.Label(label="Missed-Instrument Recovery")
-        mus_recover_lbl.add_css_class("gv-slider-label")
-        mus_recover_lbl.set_halign(Gtk.Align.START)
-        mus_recover_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_recovers = [
-            ("Smart Recovery — add instruments the main pass missed (Recommended)", "auto"),
-            ("Off — single pass (faster)", "off"),
-        ]
-        mus_recover_dd = Gtk.DropDown.new_from_strings([r[0] for r in mus_recovers])
-        mus_recover_dd.set_hexpand(True)
-        mus_recover_row.append(mus_recover_lbl)
-        mus_recover_row.append(mus_recover_dd)
-        muscriptor_box.append(mus_recover_row)
-
-        mus_speed_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_speed_lbl = Gtk.Label(label="Decoding")
-        mus_speed_lbl.add_css_class("gv-slider-label")
-        mus_speed_lbl.set_halign(Gtk.Align.START)
-        mus_speed_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_speeds = [
-            ("Accurate — sequential tie-forced (Recommended, best notes)", "accurate"),
-            ("Fast — batched (~3× faster, may miss notes)", "fast"),
-        ]
-        mus_speed_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_speeds])
-        mus_speed_dd.set_hexpand(True)
-        mus_speed_row.append(mus_speed_lbl)
-        mus_speed_row.append(mus_speed_dd)
-        muscriptor_box.append(mus_speed_row)
-
-        mus_play_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        mus_play_lbl = Gtk.Label(label="Playability & Bass Filter (E1–G4, Guitar 3–4 notes, Legato Strings)")
-        mus_play_lbl.add_css_class("gv-slider-label")
-        mus_play_lbl.set_hexpand(True)
-        mus_play_lbl.set_halign(Gtk.Align.START)
-        mus_play_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        mus_play_sw = Gtk.Switch(active=True)
-        mus_play_row.append(mus_play_lbl)
-        mus_play_row.append(mus_play_sw)
-        muscriptor_box.append(mus_play_row)
-
+        # Solo instrument filter row (visible on main surface only when 'muscriptor_solo' is chosen)
         solo_inst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         solo_inst_row.set_visible(False)
-        solo_inst_lbl = Gtk.Label(label="Solo Instrument Filter")
+        solo_inst_lbl = Gtk.Label(label="Solo Instrument")
         solo_inst_lbl.add_css_class("gv-slider-label")
-        solo_inst_lbl.set_hexpand(True)
         solo_inst_lbl.set_halign(Gtk.Align.START)
         solo_inst_specs = [
             ("Auto-Detect Solo Instrument", "auto"),
@@ -3350,10 +3249,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Drum Kit", "drums"),
         ]
         solo_inst_dd = Gtk.DropDown.new_from_strings([s[0] for s in solo_inst_specs])
+        solo_inst_dd.set_hexpand(True)
         solo_inst_row.append(solo_inst_lbl)
         solo_inst_row.append(solo_inst_dd)
-        muscriptor_box.append(solo_inst_row)
+        box.append(solo_inst_row)
 
+        # Hugging Face token UX: compact ready bar when saved, setup box only when needed or requested
         def _check_hf_token_ready() -> bool:
             if os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip():
                 return True
@@ -3363,23 +3264,33 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             except OSError:
                 return False
 
+        hf_edit_state = {"expanded": False}
+
+        hf_ready_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hf_ready_badge = Gtk.Label(label="✓ Hugging Face Ready")
+        hf_ready_badge.add_css_class("gv-stat-pill")
+        hf_ready_badge.add_css_class("gv-pedal-active")
+        hf_ready_badge.set_halign(Gtk.Align.START)
+        hf_ready_spacer = Gtk.Box()
+        hf_ready_spacer.set_hexpand(True)
+        hf_change_btn = Gtk.Button(label="Change Token")
+        hf_change_btn.add_css_class("flat")
+        hf_ready_row.append(hf_ready_badge)
+        hf_ready_row.append(hf_ready_spacer)
+        hf_ready_row.append(hf_change_btn)
+        box.append(hf_ready_row)
+
+        hf_setup_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        hf_setup_box.add_css_class("gv-track-card")
+
         hf_status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hf_badge = Gtk.Label()
+        hf_badge = Gtk.Label(label="Gated 1.3B Model: Accept license on HF & save Read Token")
         hf_badge.add_css_class("gv-stat-pill")
         hf_badge.set_hexpand(True)
         hf_badge.set_halign(Gtk.Align.START)
-        hf_badge.set_ellipsize(Pango.EllipsizeMode.END)
-        hf_badge.set_max_width_chars(38)
+        hf_badge.set_wrap(True)
+        hf_badge.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
-        def _refresh_hf_badge() -> None:
-            if _check_hf_token_ready():
-                hf_badge.set_text("✓ Hugging Face Token Ready (CC BY-NC 4.0)")
-                hf_badge.add_css_class("gv-pedal-active")
-            else:
-                hf_badge.set_text("Gated 1.3B Model: Accept license on HF & save Read Token")
-                hf_badge.remove_css_class("gv-pedal-active")
-
-        _refresh_hf_badge()
         def _open_hf_page(_b: Gtk.Button) -> None:
             import webbrowser
 
@@ -3391,14 +3302,31 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         hf_open_btn.connect("clicked", _open_hf_page)
         hf_status_row.append(hf_badge)
         hf_status_row.append(hf_open_btn)
-        muscriptor_box.append(hf_status_row)
+        hf_setup_box.append(hf_status_row)
 
         hf_tok_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hf_entry = Gtk.PasswordEntry()
-        hf_entry.set_property("placeholder-text", "hf_... (Hugging Face Read Token — saved locally)")
+        hf_entry.set_property("placeholder-text", "hf_... (Hugging Face Read Token)")
         hf_entry.set_show_peek_icon(True)
         hf_entry.set_hexpand(True)
         hf_save_btn = Gtk.Button(label="Save Token")
+
+        def _sync_hf_ui(is_muscriptor: bool = True) -> None:
+            ready = _check_hf_token_ready()
+            if ready:
+                hf_badge.set_text("✓ Hugging Face Ready (CC BY-NC 4.0)")
+                hf_badge.add_css_class("gv-pedal-active")
+            else:
+                hf_badge.set_text("Gated 1.3B Model: Accept license on HF & save Read Token")
+                hf_badge.remove_css_class("gv-pedal-active")
+            hf_ready_row.set_visible(is_muscriptor and ready)
+            hf_setup_box.set_visible(is_muscriptor and ((not ready) or hf_edit_state["expanded"]))
+            hf_change_btn.set_label("Hide Token" if hf_edit_state["expanded"] else "Change Token")
+
+        def _on_toggle_hf_setup(_b: Gtk.Button) -> None:
+            hf_edit_state["expanded"] = not hf_edit_state["expanded"]
+            sel_m = modes[int(mode_dd.get_selected())][1]
+            _sync_hf_ui(sel_m in ("muscriptor_full", "muscriptor_solo"))
 
         def _on_save_hf_token(_b: Gtk.Button) -> None:
             tok = hf_entry.get_text().strip()
@@ -3414,14 +3342,135 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 os.chmod(tok_path, 0o600)
             os.environ["HF_TOKEN"] = tok
             hf_entry.set_text("")
-            _refresh_hf_badge()
+            hf_edit_state["expanded"] = False
+            sel_m = modes[int(mode_dd.get_selected())][1]
+            _sync_hf_ui(sel_m in ("muscriptor_full", "muscriptor_solo"))
             self._toast("Hugging Face token saved cleanly!")
 
+        hf_change_btn.connect("clicked", _on_toggle_hf_setup)
         hf_save_btn.connect("clicked", _on_save_hf_token)
         hf_tok_row.append(hf_entry)
         hf_tok_row.append(hf_save_btn)
-        muscriptor_box.append(hf_tok_row)
-        box.append(muscriptor_box)
+        hf_setup_box.append(hf_tok_row)
+        box.append(hf_setup_box)
+
+        # Collapsible Advanced Settings holding expert options with clean aligned non-truncating labels
+        adv_expander = Gtk.Expander(label="Advanced Settings")
+        adv_expander.set_expanded(False)
+
+        adv_scroll = Gtk.ScrolledWindow()
+        adv_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        adv_scroll.set_propagate_natural_height(True)
+        adv_scroll.set_max_content_height(300)
+
+        adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        adv_box.add_css_class("gv-track-card")
+        adv_box.set_margin_top(6)
+
+        adv_lbl_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+        def _make_adv_row(label_text: str, widget: Gtk.Widget, tooltip: Optional[str] = None) -> Gtk.Box:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            lbl = Gtk.Label(label=label_text)
+            lbl.add_css_class("gv-slider-label")
+            lbl.set_halign(Gtk.Align.START)
+            adv_lbl_group.add_widget(lbl)
+            if tooltip:
+                row.set_tooltip_text(tooltip)
+            if isinstance(widget, Gtk.Switch):
+                spacer = Gtk.Box()
+                spacer.set_hexpand(True)
+                widget.set_halign(Gtk.Align.END)
+                row.append(lbl)
+                row.append(spacer)
+                row.append(widget)
+            else:
+                widget.set_hexpand(True)
+                row.append(lbl)
+                row.append(widget)
+            adv_box.append(row)
+            return row
+
+        mus_sizes = [
+            ("Large (1.3B)", "large"),
+            ("Medium (300M)", "medium"),
+            ("Small (100M)", "small"),
+        ]
+        mus_size_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_sizes])
+        mus_size_row = _make_adv_row("Model Size", mus_size_dd)
+
+        mus_quants = [
+            ("Auto (Recommended)", "auto"),
+            ("FP16 (~3.4 GB)", "fp16"),
+            ("INT8 (~2.1 GB)", "int8"),
+            ("INT4 (~1.5 GB)", "int4"),
+        ]
+        mus_quant_dd = Gtk.DropDown.new_from_strings([q[0] for q in mus_quants])
+        mus_quant_row = _make_adv_row("Precision", mus_quant_dd)
+
+        mus_stems = [
+            ("Direct Mix (Recommended)", "off"),
+            ("Remove Lead Vocals (HTDemucs)", "vocal-clean"),
+            ("6-Stem Split (Experimental)", "6stem"),
+        ]
+        mus_stem_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_stems])
+        mus_stem_row = _make_adv_row("Audio Input", mus_stem_dd)
+
+        mus_styles = [
+            ("Auto (Natural)", "auto"),
+            ("Pop / V-Pop / Synth", "vpop"),
+            ("EDM / Synthwave", "edm"),
+            ("Anime OST / J-Rock", "anime"),
+            ("Rock / Metal", "rock"),
+            ("Orchestra / Classical", "orchestra"),
+            ("Jazz / Lo-Fi / R&B", "jazz"),
+            ("Acoustic / Ballad", "acoustic"),
+            ("Vietnamese Folk-Pop", "vietnamese"),
+            ("East-Asian Traditional", "east_asian"),
+            ("Chiptune / 8-Bit", "chiptune"),
+        ]
+        mus_style_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_styles])
+        mus_style_row = _make_adv_row("Genre Palette", mus_style_dd)
+
+        mus_speeds = [
+            ("Accurate (Best Notes)", "accurate"),
+            ("Fast (~3× Faster)", "fast"),
+        ]
+        mus_speed_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_speeds])
+        mus_speed_row = _make_adv_row("Decoding", mus_speed_dd)
+
+        mus_recovers = [
+            ("Smart Recovery (Auto)", "auto"),
+            ("Off (Single Pass)", "off"),
+        ]
+        mus_recover_dd = Gtk.DropDown.new_from_strings([r[0] for r in mus_recovers])
+        mus_recover_row = _make_adv_row("Missed Notes", mus_recover_dd)
+
+        mus_play_sw = Gtk.Switch(active=True)
+        mus_play_row = _make_adv_row(
+            "Playability",
+            mus_play_sw,
+            tooltip="Clamp Bass E1–G4, cap Guitar chords to 3–4 notes, smooth String legato",
+        )
+
+        hw_modes = [
+            ("Auto (Recommended)", "auto"),
+            ("NVIDIA / AMD GPU", "cuda"),
+            ("Integrated GPU", "igpu"),
+            ("CPU Only", "cpu"),
+        ]
+        hw_dd = Gtk.DropDown.new_from_strings([h[0] for h in hw_modes])
+        _make_adv_row("Hardware", hw_dd)
+
+        clean_modes = [("Balanced", "balanced"), ("Strict (Extra Clean)", "strict"), ("Raw / Detailed", "off")]
+        clean_dd = Gtk.DropDown.new_from_strings([c[0] for c in clean_modes])
+        _make_adv_row("Cleanup", clean_dd)
+
+        split_sw = Gtk.Switch(active=True)
+        _make_adv_row("Split Piano L/R", split_sw)
+
+        adv_scroll.set_child(adv_box)
+        adv_expander.set_child(adv_scroll)
 
         # Target Instrument Set List panel (visible when 'target' mode is chosen; Auto-Detect ON by default)
         target_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -3526,41 +3575,22 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         def _on_mode_changed(*_args) -> None:
             sel_mode = modes[int(mode_dd.get_selected())][1]
             sel_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
+            is_mus = sel_mode in ("muscriptor_full", "muscriptor_solo")
+            mode_hint_lbl.set_text(mode_hints.get(sel_mode, ""))
             target_box.set_visible(sel_mode == "target")
-            muscriptor_box.set_visible(sel_mode in ("muscriptor_full", "muscriptor_solo"))
+            solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
+            _sync_hf_ui(is_mus)
+            mus_size_row.set_visible(is_mus)
+            mus_quant_row.set_visible(is_mus)
+            mus_speed_row.set_visible(is_mus)
             mus_stem_row.set_visible(sel_mode == "muscriptor_full")
             mus_style_row.set_visible(sel_mode == "muscriptor_full")
             mus_play_row.set_visible(sel_mode == "muscriptor_full")
             mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem != "6stem")
-            solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
 
         mode_dd.connect("notify::selected", _on_mode_changed)
         mus_stem_dd.connect("notify::selected", _on_mode_changed)
         _on_mode_changed()
-
-        hw_modes = [
-            ("Hardware: Auto (Recommended — System Specs)", "auto"),
-            ("NVIDIA / AMD GPU (CUDA / ROCm)", "cuda"),
-            ("Integrated GPU (Intel / DirectML / Apple)", "igpu"),
-            ("CPU Only", "cpu"),
-        ]
-        hw_dd = Gtk.DropDown.new_from_strings([h[0] for h in hw_modes])
-        box.append(hw_dd)
-
-        opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        clean_modes = [("Balanced Cleanup", "balanced"), ("Strict (Extra Clean)", "strict"), ("Raw / Detailed", "off")]
-        clean_dd = Gtk.DropDown.new_from_strings([c[0] for c in clean_modes])
-        clean_dd.set_hexpand(True)
-
-        split_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        split_lbl = Gtk.Label(label="Split L/R Hand")
-        split_lbl.add_css_class("gv-slider-label")
-        split_sw = Gtk.Switch(active=True)
-        split_box.append(split_lbl)
-        split_box.append(split_sw)
-        opts_row.append(clean_dd)
-        opts_row.append(split_box)
-        box.append(opts_row)
 
         also_sheet_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         also_sheet_lbl = Gtk.Label(label="Also generate Playable Sheet Music PDF")
@@ -3571,6 +3601,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         also_sheet_row.append(also_sheet_lbl)
         also_sheet_row.append(also_sheet_sw)
         box.append(also_sheet_row)
+        box.append(adv_expander)
 
         stage_lbl = Gtk.Label(label="Ready (Auto Hardware)")
         stage_lbl.add_css_class("gv-song-meta")
@@ -3722,6 +3753,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             choose_out_btn.set_sensitive(False)
             mode_dd.set_sensitive(False)
             hw_dd.set_sensitive(False)
+            clean_dd.set_sensitive(False)
+            split_sw.set_sensitive(False)
             mus_size_dd.set_sensitive(False)
             mus_quant_dd.set_sensitive(False)
             mus_stem_dd.set_sensitive(False)
@@ -3798,6 +3831,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 choose_out_btn.set_sensitive(True)
                 mode_dd.set_sensitive(True)
                 hw_dd.set_sensitive(True)
+                clean_dd.set_sensitive(True)
+                split_sw.set_sensitive(True)
                 mus_size_dd.set_sensitive(True)
                 mus_quant_dd.set_sensitive(True)
                 mus_stem_dd.set_sensitive(True)

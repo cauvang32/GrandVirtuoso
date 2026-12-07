@@ -627,11 +627,13 @@ def _apply_style_palette(
     """Remap decoded tracks across 11 universal genres + auto 808 sub-bass detection."""
     import statistics
 
-    # Drop tiny stray tracks: <6 notes normally, or <15 notes when >=6 melodic tracks exist
+    # Drop tiny stray hallucinated tracks cleanly
     mel_tracks = [t for t in note_tracks if not t["is_drum"]]
     substantial = [t for t in mel_tracks if len(t["pairs"]) >= 30]
     if len(mel_tracks) >= 6:
         note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 15]
+    elif len(mel_tracks) >= 4 and len(substantial) >= 2:
+        note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 12]
     elif len(substantial) >= 2:
         note_tracks = [t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= 6]
 
@@ -864,6 +866,19 @@ def _reconstruct_midi_velocities_and_polish(
     mid = mido.MidiFile(file=io.BytesIO(raw_midi_bytes))
     ppq = max(1, int(mid.ticks_per_beat))
 
+    # Read bar_offset inserted by muscriptor.utils.midi.notes_to_midi so audio timing stays aligned
+    bar_offset = 0.0
+    for trk in mid.tracks:
+        for msg in trk:
+            if msg.is_meta and msg.type == "marker" and msg.text.startswith("muscriptor:bar_offset="):
+                try:
+                    bar_offset = float(msg.text.split("=", 1)[1])
+                except ValueError:
+                    bar_offset = 0.0
+                break
+        if bar_offset != 0.0:
+            break
+
     # Build tempo segments for tick <-> sec
     tempo_changes: List[Tuple[int, int]] = [(0, 500000)]
     for trk in mid.tracks:
@@ -950,7 +965,7 @@ def _reconstruct_midi_velocities_and_polish(
         for msg in trk:
             abs_t += msg.time
             if msg.is_meta:
-                if msg.type in ("set_tempo", "time_signature", "key_signature"):
+                if msg.type in ("set_tempo", "time_signature", "key_signature", "marker"):
                     meta_msgs.append((abs_t, msg.copy(time=0)))
                 elif msg.type == "track_name" and not t_name:
                     t_name = msg.name
@@ -980,7 +995,8 @@ def _reconstruct_midi_velocities_and_polish(
             s1 = tick_to_sec(te)
             if not is_drum and (s1 - s0) < min_dur_sec:
                 continue
-            db_val = measure_db(p, s0, is_drum)
+            audio_s0 = max(0.0, s0 - bar_offset)
+            db_val = measure_db(p, audio_s0, is_drum)
             filtered_pairs.append((ts, te, p, db_val))
         bass_sub_ratio = (
             sum(1 for _ts, _te, p, _v in filtered_pairs if p < 28) / float(max(1, len(filtered_pairs)))
@@ -997,18 +1013,16 @@ def _reconstruct_midi_velocities_and_polish(
                 merged = [p_notes[0]]
                 for ts2, te2, p, v2 in p_notes[1:]:
                     ts1, te1, _p, v1 = merged[-1]
-                    end1_sec = tick_to_sec(te1)
-                    st2_sec = tick_to_sec(ts2)
-                    near_bnd = end1_sec >= 4.9 and abs(end1_sec - round(end1_sec / 5.0) * 5.0) <= 0.08
-                    if near_bnd and (-0.02 <= (st2_sec - end1_sec) <= 0.08):
+                    end1_audio = tick_to_sec(te1) - bar_offset
+                    st2_audio = tick_to_sec(ts2) - bar_offset
+                    near_bnd = end1_audio >= 4.9 and abs(end1_audio - round(end1_audio / 5.0) * 5.0) <= 0.08
+                    if near_bnd and (-0.02 <= (st2_audio - end1_audio) <= 0.08):
                         merged[-1] = (ts1, max(te1, te2), p, max(v1, v2))
                     else:
                         merged.append((ts2, te2, p, v2))
                 stitched.extend(merged)
             stitched.sort(key=lambda x: (x[0], x[2]))
             filtered_pairs = stitched
-        if playability:
-            filtered_pairs = _apply_playability_constraints(filtered_pairs, prog, is_drum, tick_to_sec)
         if filtered_pairs:
             note_tracks.append(
                 {
@@ -1055,6 +1069,11 @@ def _reconstruct_midi_velocities_and_polish(
             (ts, te, p, max(1, min(127, int(round(lo_v + max(0.0, min(1.0, (float(dbv) - lo_db) / span_db)) * (hi_v - lo_v))))))
             for ts, te, p, dbv in t["pairs"]
         ]
+
+    if playability:
+        for t in note_tracks:
+            t["pairs"] = _apply_playability_constraints(t["pairs"], int(t["program"]), t["is_drum"], tick_to_sec)
+        note_tracks = [t for t in note_tracks if t["pairs"]]
 
     if solo_spec is None:
         note_tracks = _apply_style_palette(note_tracks, style=style, tick_to_sec=tick_to_sec)
@@ -1658,7 +1677,7 @@ def run_muscriptor(
     json_progress: bool = False,
     recover: str = "auto",
     speed: str = "accurate",
-    stem_split: str = "auto",
+    stem_split: str = "off",
     playability: bool = True,
     style: str = "auto",
     ai_python: Optional[str] = None,
@@ -1719,7 +1738,7 @@ def run_muscriptor(
                 mix_rms = float(manifest.get("mix_rms_dbfs", -60.0))
                 voc_rms = float(manifest.get("vocals_rms_dbfs", -120.0))
                 inst_p = manifest.get("inst_path", "")
-                if voc_rms >= mix_rms - 16.0 and os.path.isfile(inst_p):
+                if voc_rms >= mix_rms - 14.0 and os.path.isfile(inst_p):
                     wav_path = inst_p
                     used_split_mode = "vocal-clean"
                 else:
@@ -1889,7 +1908,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--quant", choices=["auto", "int8", "int4", "fp16", "fp32"], default="auto")
     parser.add_argument("--recover", choices=["auto", "off"], default="auto")
     parser.add_argument("--speed", choices=["accurate", "fast"], default="accurate")
-    parser.add_argument("--stem-split", choices=["auto", "vocal-clean", "off", "6stem"], default="auto")
+    parser.add_argument("--stem-split", choices=["off", "vocal-clean", "auto", "6stem"], default="off")
     parser.add_argument("--playability", choices=["on", "off"], default="on")
     parser.add_argument("--style", choices=list(STYLE_CHOICES), default="auto")
     parser.add_argument("--ai-python", default=None, help="Optional path to ai_venv Python for 6-stem isolation")
