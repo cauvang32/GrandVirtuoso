@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import gc
 import json
 import math
 import os
@@ -12,15 +13,23 @@ import sys
 from typing import Dict, List, Optional
 
 import numpy as np
+import scipy.signal as sps
+import soundfile as sf
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from ai_transcriber.engines import transcribe_yourmt3_multi  # noqa: E402
-from ai_transcriber.separator import decode_audio_ffmpeg  # noqa: E402
+from ai_transcriber.separator import (  # noqa: E402
+    decode_audio_ffmpeg,
+    rms_dbfs,
+    separate_stems_htdemucs_6s,
+)
 
 CHUNK_SEC = 5.0
+TARGET_SR = 16000
+CHUNK_SAMPLES = int(round(CHUNK_SEC * TARGET_SR))
 
 
 def map_gm_to_muscriptor_group(program: int, is_drum: bool) -> Optional[str]:
@@ -134,13 +143,127 @@ def _compute_chunk_acoustic_stats(wav: np.ndarray, sr: int, num_chunks: int) -> 
     return bass_rms_list, flux_list
 
 
-def analyze_instruments(input_audio: str, output_json: str, device: str = "auto") -> dict:
-    """Detect per-5s-chunk active instruments on full mix via YourMT3+ and acoustic stats."""
-    wav, sr = decode_audio_ffmpeg(input_audio, target_sr=16000)
-    duration_sec = float(wav.shape[0]) / float(max(1, sr))
+def _resample_audio(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Resample 1D/2D audio cleanly via polyphase filtering."""
+    arr = wav.astype(np.float32)
+    if src_sr == dst_sr:
+        return np.clip(arr, -1.0, 1.0)
+    g = math.gcd(int(src_sr), int(dst_sr))
+    up, dn = int(dst_sr) // g, int(src_sr) // g
+    if arr.ndim == 1:
+        return np.clip(sps.resample_poly(arr, up, dn).astype(np.float32), -1.0, 1.0)
+    cols = [sps.resample_poly(arr[:, c], up, dn).astype(np.float32) for c in range(arr.shape[1])]
+    return np.clip(np.stack(cols, axis=1), -1.0, 1.0)
+
+
+def _to_mono_16k(wav: np.ndarray, src_sr: int) -> np.ndarray:
+    mono = wav.mean(axis=1).astype(np.float32) if wav.ndim > 1 else wav.astype(np.float32)
+    return _resample_audio(mono, src_sr, TARGET_SR)
+
+
+def _chunk_rms_list(mono: np.ndarray, num_chunks: int) -> List[float]:
+    return [round(rms_dbfs(mono[k * CHUNK_SAMPLES : (k + 1) * CHUNK_SAMPLES]), 2) for k in range(num_chunks)]
+
+
+def _compute_guitar_distorted_chunks(guitar_mono: np.ndarray, num_chunks: int) -> List[bool]:
+    """Detect whether active guitar chunks have distorted spectral crunch vs clean timbre."""
+    n_fft = 2048
+    hop = 512
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(TARGET_SR))
+    all_lo, all_hi = int(np.searchsorted(freqs, 120.0)), int(np.searchsorted(freqs, 5500.0))
+    hi_lo, hi_hi = int(np.searchsorted(freqs, 1400.0)), int(np.searchsorted(freqs, 5500.0))
+    fl_lo, fl_hi = int(np.searchsorted(freqs, 500.0)), int(np.searchsorted(freqs, 4500.0))
+    win = np.hanning(n_fft).astype(np.float32)
+
+    out: List[bool] = []
+    for k in range(num_chunks):
+        seg = guitar_mono[k * CHUNK_SAMPLES : (k + 1) * CHUNK_SAMPLES]
+        if seg.size < n_fft:
+            seg = np.pad(seg, (0, n_fft - seg.size))
+        n_frames = 1 + (seg.size - n_fft) // hop
+        frames = np.lib.stride_tricks.sliding_window_view(seg, n_fft)[::hop][:n_frames]
+        spec = np.abs(np.fft.rfft(frames * win[None, :], axis=1)) + 1e-8
+        tot_e = float(np.sqrt(np.mean(spec[:, all_lo:all_hi] ** 2)))
+        hi_e = float(np.sqrt(np.mean(spec[:, hi_lo:hi_hi] ** 2)))
+        hi_ratio = hi_e / max(1e-7, tot_e)
+        band = spec[:, fl_lo:fl_hi]
+        geom = float(np.exp(np.mean(np.log(band))))
+        arith = float(np.mean(band))
+        flatness = geom / max(1e-7, arith)
+        out.append(bool((hi_ratio >= 0.38 and flatness >= 0.16) or hi_ratio >= 0.48))
+    return out
+
+
+def analyze_instruments(
+    input_audio: str,
+    output_json: str,
+    device: str = "auto",
+    stem_dir: Optional[str] = None,
+) -> dict:
+    """Detect per-5s-chunk active instruments & physical HTDemucs_6s stem evidence."""
+    wav_44k, sr_44k = decode_audio_ffmpeg(input_audio, target_sr=44100)
+    wav_16k = _resample_audio(wav_44k, sr_44k, TARGET_SR)
+    mix_mono = wav_16k.mean(axis=1).astype(np.float32) if wav_16k.ndim > 1 else wav_16k.astype(np.float32)
+    duration_sec = float(mix_mono.shape[0]) / float(TARGET_SR)
     num_chunks = max(1, int(math.ceil(duration_sec / CHUNK_SEC)))
 
-    stems = transcribe_yourmt3_multi(wav, sr, device=device)
+    mix_chunk_rms = _chunk_rms_list(mix_mono, num_chunks)
+    stem_chunk_rms: Dict[str, List[float]] = {}
+    piano_absent_chunks: List[bool] = [False] * num_chunks
+    guitar_distorted_chunks: List[bool] = [False] * num_chunks
+    stem_wav_paths: Dict[str, str] = {}
+
+    try:
+        demucs_stems = separate_stems_htdemucs_6s(wav_44k, sr_44k, device=device, shifts=1)
+        target_len = mix_mono.shape[0]
+        if stem_dir:
+            os.makedirs(stem_dir, exist_ok=True)
+        for s_name in ("drums", "bass", "guitar", "piano", "other", "vocals"):
+            if s_name not in demucs_stems:
+                continue
+            s_arr, s_sr = demucs_stems[s_name]
+            s_mono = _to_mono_16k(s_arr, s_sr)
+            if s_mono.shape[0] < target_len:
+                s_mono = np.pad(s_mono, (0, target_len - s_mono.shape[0]))
+            else:
+                s_mono = s_mono[:target_len]
+            stem_chunk_rms[s_name] = _chunk_rms_list(s_mono, num_chunks)
+            if s_name == "guitar":
+                guitar_distorted_chunks = _compute_guitar_distorted_chunks(s_mono, num_chunks)
+            if stem_dir and s_name in ("drums", "bass", "guitar"):
+                out_wav = os.path.join(stem_dir, f"{s_name}.wav")
+                sf.write(out_wav, s_mono, TARGET_SR, subtype="PCM_16")
+                stem_wav_paths[s_name] = out_wav
+        del demucs_stems
+
+        if all(k in stem_chunk_rms for k in ("drums", "bass", "guitar", "piano", "other")):
+            d_ck = stem_chunk_rms["drums"]
+            b_ck = stem_chunk_rms["bass"]
+            g_ck = stem_chunk_rms["guitar"]
+            p_ck = stem_chunk_rms["piano"]
+            o_ck = stem_chunk_rms["other"]
+            piano_absent_chunks = []
+            for k in range(num_chunks):
+                piano_rel = p_ck[k] - mix_chunk_rms[k]
+                other_active = max(d_ck[k], b_ck[k], g_ck[k], o_ck[k]) >= mix_chunk_rms[k] - 12.0
+                piano_absent = bool(
+                    other_active and (piano_rel < -15.5 or (p_ck[k] < -44.0 and mix_chunk_rms[k] > -30.0))
+                )
+                piano_absent_chunks.append(piano_absent)
+    except Exception as exc:
+        print(f"Warning: HTDemucs_6s energy scan skipped ({exc})", file=sys.stderr, flush=True)
+    finally:
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    del wav_44k
+    stems = transcribe_yourmt3_multi(wav_16k, TARGET_SR, device=device)
 
     chunk_counts: List[Dict[str, int]] = [defaultdict(int) for _ in range(num_chunks)]
     chunk_durs: List[Dict[str, float]] = [defaultdict(float) for _ in range(num_chunks)]
@@ -204,7 +327,7 @@ def analyze_instruments(input_audio: str, output_json: str, device: str = "auto"
     for k in range(num_chunks):
         out_chunk_counts.append({inst: int(cnt) for inst, cnt in sorted(chunk_counts[k].items()) if inst in valid_insts and cnt > 0})
 
-    bass_rms_db, onset_flux = _compute_chunk_acoustic_stats(wav, sr, num_chunks)
+    bass_rms_db, onset_flux = _compute_chunk_acoustic_stats(mix_mono, TARGET_SR, num_chunks)
 
     payload = {
         "duration_sec": round(duration_sec, 3),
@@ -214,6 +337,11 @@ def analyze_instruments(input_audio: str, output_json: str, device: str = "auto"
         "chunk_prompts": chunk_prompts,
         "chunk_bass_rms_db": bass_rms_db,
         "chunk_onset_flux": onset_flux,
+        "mix_chunk_rms": mix_chunk_rms,
+        "stem_chunk_rms": stem_chunk_rms,
+        "piano_absent_chunks": piano_absent_chunks,
+        "guitar_distorted_chunks": guitar_distorted_chunks,
+        "stem_wav_paths": stem_wav_paths,
     }
     os.makedirs(os.path.dirname(os.path.abspath(output_json)) or ".", exist_ok=True)
     Path(output_json).write_text(json.dumps(payload), encoding="utf-8")
@@ -221,13 +349,14 @@ def analyze_instruments(input_audio: str, output_json: str, device: str = "auto"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Hybrid per-chunk instrument recognizer (YourMT3+)")
+    parser = argparse.ArgumentParser(description="Hybrid per-chunk instrument recognizer (HTDemucs_6s + YourMT3+)")
     parser.add_argument("input_audio")
     parser.add_argument("output_json")
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--stem-dir", default=None)
     args = parser.parse_args(argv)
     try:
-        analyze_instruments(args.input_audio, args.output_json, device=args.device)
+        analyze_instruments(args.input_audio, args.output_json, device=args.device, stem_dir=args.stem_dir)
         return 0
     except Exception as exc:
         print(f"Instrument recognizer error: {exc}", file=sys.stderr, flush=True)

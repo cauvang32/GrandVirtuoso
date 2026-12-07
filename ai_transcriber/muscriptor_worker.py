@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -642,7 +642,11 @@ def _apply_style_palette(
         min_keep = 6
     if min_keep > 0:
         note_tracks = [
-            t for t in note_tracks if t["is_drum"] or len(t["pairs"]) >= min_keep or _tot_dur(t) >= 2.5
+            t
+            for t in note_tracks
+            if t["is_drum"]
+            or len(t["pairs"]) >= min_keep
+            or (int(t["program"]) >= 40 and len(t["pairs"]) >= 6 and _tot_dur(t) >= 2.5)
         ]
 
     st = (style or "auto").strip().lower()
@@ -1494,13 +1498,34 @@ def _recover_missed_instruments(
     n_chunks = max(1, int(np.ceil(wav.shape[-1] / seg)))
     dur_sec = float(wav.shape[-1]) / 16000.0
 
-    # Path A: Guided surgical span recovery using Stage-1 YourMT3+ instrument recognition
-    if recog_manifest and recog_manifest.get("song_counts"):
+    # Path A: Guided surgical span recovery using Stage-1 HTDemucs_6s + YourMT3+ evidence
+    if recog_manifest and (recog_manifest.get("song_counts") or recog_manifest.get("stem_chunk_rms")):
         song_counts: Dict[str, int] = recog_manifest.get("song_counts", {})
         chunk_counts: List[Dict[str, int]] = recog_manifest.get("chunk_counts", [])
+        mix_ck: List[float] = recog_manifest.get("mix_chunk_rms", [])
+        stem_ck: Dict[str, List[float]] = recog_manifest.get("stem_chunk_rms", {})
+        piano_absent: List[bool] = recog_manifest.get("piano_absent_chunks", [])
+        guitar_dist: List[bool] = recog_manifest.get("guitar_distorted_chunks", [])
+        stem_wav_paths: Dict[str, str] = recog_manifest.get("stem_wav_paths", {})
         min_song = 12 if dur_sec >= 30.0 else 5
 
-        candidates: List[Tuple[int, int, str, List[int]]] = []
+        by_fam: Dict[str, Tuple[int, str, set, int]] = {}
+        min_miss_chunks = 2 if n_chunks >= 6 else 1
+
+        def _reg_cand(inst: str, chunks_list: List[int], prio: int, bonus_notes: int) -> None:
+            if not chunks_list:
+                return
+            fam = _instrument_family(inst)
+            prev = by_fam.get(fam)
+            if prev is None:
+                by_fam[fam] = (prio, inst, set(chunks_list), bonus_notes)
+            else:
+                p_prio, p_inst, p_set, p_bn = prev
+                merged = p_set | set(chunks_list)
+                # Prefer stronger note count / distorted distinction
+                chosen_inst = inst if bonus_notes > p_bn else p_inst
+                by_fam[fam] = (max(p_prio, prio), chosen_inst, merged, p_bn + bonus_notes)
+
         for inst, scnt in sorted(song_counts.items(), key=lambda kv: -kv[1]):
             if int(scnt) < min_song:
                 continue
@@ -1510,25 +1535,73 @@ def _recover_missed_instruments(
             miss_chunks = [
                 k
                 for k in range(min(n_chunks, len(chunk_counts)))
-                if chunk_counts[k].get(inst, 0) >= min_ck and base_fam_chunks[k].get(fam, 0) <= max_base_fam
+                if chunk_counts[k].get(inst, 0) >= min_ck
+                and base_fam_chunks[k].get(fam, 0) <= max_base_fam
+                and not (inst == "acoustic_piano" and k < len(piano_absent) and piano_absent[k])
             ]
-            min_miss_chunks = 2 if n_chunks >= 6 else 1
-            if len(miss_chunks) >= min_miss_chunks:
+            if miss_chunks:
                 miss_notes = sum(chunk_counts[k].get(inst, 0) for k in miss_chunks)
-                prio = 2 if fam in ("drums", "bass") else 1
-                candidates.append((prio, miss_notes, inst, miss_chunks))
+                prio = 2 if fam in ("drums", "bass", "guitar") else 1
+                _reg_cand(inst, miss_chunks, prio, miss_notes)
 
-        candidates.sort(key=lambda x: (-x[0], -x[1]))
-        chosen: List[Tuple[str, List[int]]] = []
-        used_fams = set()
-        for _prio, _mn, inst, miss_chunks in candidates:
-            fam = _instrument_family(inst)
-            if fam in used_fams:
-                continue
-            used_fams.add(fam)
-            chosen.append((inst, miss_chunks))
-            if len(chosen) >= 4:
-                break
+        # Physical HTDemucs_6s stem missing-span candidates (catches loud climax Guitar, Drums, Bass, Piano)
+        if mix_ck and stem_ck:
+            g_ck = stem_ck.get("guitar", [])
+            if g_ck:
+                g_miss = [
+                    k
+                    for k in range(min(n_chunks, len(mix_ck), len(g_ck)))
+                    if g_ck[k] >= mix_ck[k] - 12.0 and g_ck[k] >= -32.0 and base_fam_chunks[k].get("guitar", 0) <= 2
+                ]
+                if g_miss:
+                    dist_hits = sum(1 for k in g_miss if k < len(guitar_dist) and guitar_dist[k])
+                    g_inst = (
+                        "distorted_electric_guitar"
+                        if (dist_hits * 2 >= len(g_miss) or song_counts.get("distorted_electric_guitar", 0) >= 15)
+                        else "clean_electric_guitar"
+                    )
+                    _reg_cand(g_inst, g_miss, 2, len(g_miss) * 15)
+
+            d_ck = stem_ck.get("drums", [])
+            if d_ck:
+                d_miss = [
+                    k
+                    for k in range(min(n_chunks, len(mix_ck), len(d_ck)))
+                    if d_ck[k] >= mix_ck[k] - 12.0 and d_ck[k] >= -32.0 and base_fam_chunks[k].get("drums", 0) <= 2
+                ]
+                if d_miss:
+                    _reg_cand("drums", d_miss, 2, len(d_miss) * 15)
+
+            b_ck = stem_ck.get("bass", [])
+            if b_ck:
+                b_miss = [
+                    k
+                    for k in range(min(n_chunks, len(mix_ck), len(b_ck)))
+                    if b_ck[k] >= mix_ck[k] - 12.0 and b_ck[k] >= -32.0 and base_fam_chunks[k].get("bass", 0) <= 1
+                ]
+                if b_miss:
+                    _reg_cand("electric_bass", b_miss, 2, len(b_miss) * 12)
+
+            p_ck = stem_ck.get("piano", [])
+            if p_ck:
+                p_miss = [
+                    k
+                    for k in range(min(n_chunks, len(mix_ck), len(p_ck)))
+                    if not (k < len(piano_absent) and piano_absent[k])
+                    and p_ck[k] >= mix_ck[k] - 10.0
+                    and p_ck[k] >= -32.0
+                    and base_fam_chunks[k].get("piano", 0) == 0
+                ]
+                if p_miss:
+                    _reg_cand("acoustic_piano", p_miss, 1, len(p_miss) * 12)
+
+        ranked_cands = [
+            (prio, len(ck_set) * 10 + bn, inst, sorted(ck_set))
+            for _fam, (prio, inst, ck_set, bn) in by_fam.items()
+            if len(ck_set) >= min_miss_chunks
+        ]
+        ranked_cands.sort(key=lambda x: (-x[0], -x[1]))
+        chosen: List[Tuple[str, List[int]]] = [(inst, chs) for _p, _sc, inst, chs in ranked_cands[:4]]
 
         print(
             f"[recover-hybrid] base={dict(base_count)} targets={[(i, len(c)) for i, c in chosen]}",
@@ -1538,6 +1611,18 @@ def _recover_missed_instruments(
         if not chosen:
             return [], {}
 
+        from muscriptor.utils.audio import load_audio
+
+        stem_key_for_inst = {
+            "drums": "drums",
+            "electric_bass": "bass",
+            "acoustic_bass": "bass",
+            "acoustic_guitar": "guitar",
+            "clean_electric_guitar": "guitar",
+            "distorted_electric_guitar": "guitar",
+        }
+        stem_wav_cache: Dict[str, torch.Tensor] = {}
+
         total_span_chunks = sum((b - a + 1) for _inst, chs in chosen for a, b in _group_chunk_spans(chs))
         done_chunks = 0
         kept_events: list = []
@@ -1545,9 +1630,19 @@ def _recover_missed_instruments(
         index_base = 10_000_000
 
         for inst, miss_chunks in chosen:
+            src_wav = wav
+            s_key = stem_key_for_inst.get(inst)
+            if s_key and s_key in stem_wav_paths and os.path.isfile(stem_wav_paths[s_key]):
+                if s_key not in stem_wav_cache:
+                    sw = load_audio(stem_wav_paths[s_key], target_sr=16000).detach().float()
+                    if sw.dim() == 1:
+                        sw = sw.unsqueeze(0)
+                    stem_wav_cache[s_key] = sw
+                src_wav = stem_wav_cache[s_key]
+
             spans = _group_chunk_spans(miss_chunks)
             for a, b in spans:
-                span_wav = wav[:, a * seg : (b + 1) * seg]
+                span_wav = src_wav[:, a * seg : (b + 1) * seg]
                 if span_wav.shape[-1] == 0:
                     continue
                 span_n = b - a + 1
@@ -1556,7 +1651,7 @@ def _recover_missed_instruments(
                     cur = min(total_span_chunks, _base + done)
                     _emit(
                         json_progress,
-                        0.74 + 0.14 * cur / float(max(1, total_span_chunks)),
+                        0.76 + 0.12 * cur / float(max(1, total_span_chunks)),
                         f"MuScriptor {size_lbl} recovering {_inst.replace('_', ' ')} ({cur}/{total_span_chunks} chunks)...",
                     )
 
@@ -1722,14 +1817,15 @@ def _run_instrument_recognizer(
     device: str,
     ai_python: Optional[str],
 ) -> Optional[dict]:
-    """Run YourMT3+ hybrid per-chunk instrument recognizer in ai_venv subprocess (frees VRAM afterward)."""
+    """Run HTDemucs_6s + YourMT3+ hybrid per-chunk instrument recognizer in ai_venv (frees VRAM afterward)."""
     ai_py = _find_ai_python(ai_python)
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instrument_recognizer_helper.py")
     if not ai_py or not os.path.isfile(helper):
         return None
     out_json = os.path.join(tmp_dir, "recog_manifest.json")
+    stem_dir = os.path.join(tmp_dir, "recog_stems")
     proc = subprocess.run(
-        [ai_py, helper, input_audio, out_json, "--device", device],
+        [ai_py, helper, input_audio, out_json, "--device", device, "--stem-dir", stem_dir],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1741,7 +1837,7 @@ def _run_instrument_recognizer(
     try:
         data = json.loads(Path(out_json).read_text(encoding="utf-8"))
         print(
-            f"[recog-hybrid] detected song instruments={data.get('song_counts', {})}",
+            f"[recog-hybrid] song={data.get('song_counts', {})} piano_absent={data.get('piano_absent_chunks', [])}",
             file=sys.stderr,
             flush=True,
         )
@@ -1749,6 +1845,170 @@ def _run_instrument_recognizer(
     except Exception as exc:
         print(f"Warning: failed reading recognizer manifest ({exc})", file=sys.stderr, flush=True)
         return None
+
+
+def _collect_union_guided(
+    model,
+    wav,
+    recog_manifest: dict,
+    batch_size: int,
+    prelude: bool,
+    json_progress: bool = False,
+    size_lbl: str = "1.3B",
+    quant_lbl: str = "",
+) -> list:
+    """Two-phase union-guided decoding with per-chunk anti-piano-collapse protection."""
+    import gc
+    import torch
+    import torch.nn.functional as F
+    from muscriptor.events import NoteStartEvent, ProgressEvent, decode_model_tokens
+    from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES, instrument_group_from_names
+
+    def _scout_cb(done, tot):
+        _emit(
+            json_progress,
+            0.18 + 0.12 * done / float(max(1, tot)),
+            f"MuScriptor {size_lbl} quick acoustic scout ({done}/{tot} chunks)...",
+        )
+
+    _emit(json_progress, 0.18, f"MuScriptor {size_lbl} quick acoustic scout...")
+    scout_evs = _collect(model, wav, None, _auto_batch(4), False, _scout_cb)
+
+    wav_dev = model._load_wav(wav, 16000)
+    total_samples = wav_dev.shape[-1]
+    seg_samples = 80000
+    num_chunks = max(1, math.ceil(total_samples / seg_samples))
+
+    scout_ck: List[Counter] = [Counter() for _ in range(num_chunks)]
+    for ev in scout_evs:
+        if isinstance(ev, NoteStartEvent):
+            ck = max(0, min(num_chunks - 1, int(ev.start_time // 5.0)))
+            scout_ck[ck][ev.instrument] += 1
+
+    mix_ck: List[float] = recog_manifest.get("mix_chunk_rms", [])
+    stem_ck: Dict[str, List[float]] = recog_manifest.get("stem_chunk_rms", {})
+    piano_absent: List[bool] = recog_manifest.get("piano_absent_chunks", [])
+    guitar_dist: List[bool] = recog_manifest.get("guitar_distorted_chunks", [])
+    ymt_prompts: List[List[str]] = recog_manifest.get("chunk_prompts", [])
+    ymt_ck: List[Dict[str, int]] = recog_manifest.get("chunk_counts", [])
+    song_counts: Dict[str, int] = recog_manifest.get("song_counts", {})
+
+    d_ck = stem_ck.get("drums", [])
+    b_ck = stem_ck.get("bass", [])
+    g_ck = stem_ck.get("guitar", [])
+    o_ck = stem_ck.get("other", [])
+
+    all_conditions = []
+    seek_times: List[float] = []
+    p_abs_flags: List[bool] = []
+
+    for k in range(num_chunks):
+        chunk = wav_dev[:, k * seg_samples : (k + 1) * seg_samples]
+        if chunk.shape[-1] < seg_samples:
+            chunk = F.pad(chunk, (0, seg_samples - chunk.shape[-1]))
+
+        mix_k = mix_ck[k] if k < len(mix_ck) else -25.0
+        is_p_abs = bool(piano_absent[k]) if k < len(piano_absent) else False
+        is_g_dist = bool(guitar_dist[k]) if k < len(guitar_dist) else False
+        p_abs_flags.append(is_p_abs)
+
+        cand: Counter = Counter()
+        for inst in (ymt_prompts[k] if k < len(ymt_prompts) else []):
+            cnt_y = ymt_ck[k].get(inst, 3) if k < len(ymt_ck) else 3
+            cand[inst] += max(3, int(cnt_y))
+        for inst, cnt in scout_ck[k].items():
+            if cnt >= 3:
+                cand[inst] += int(cnt)
+
+        if k < len(d_ck) and d_ck[k] >= mix_k - 13.0 and d_ck[k] >= -34.0:
+            cand["drums"] += 12
+        if k < len(b_ck) and b_ck[k] >= mix_k - 13.0 and b_ck[k] >= -34.0:
+            cand["electric_bass"] += 12
+        if k < len(g_ck) and g_ck[k] >= mix_k - 14.0 and g_ck[k] >= -34.0:
+            g_inst = (
+                "distorted_electric_guitar"
+                if (is_g_dist or (song_counts.get("distorted_electric_guitar", 0) >= 15 and g_ck[k] >= mix_k - 10.0))
+                else "clean_electric_guitar"
+            )
+            cand[g_inst] += 15 if g_ck[k] >= mix_k - 10.0 else 10
+
+        if is_p_abs:
+            cand.pop("acoustic_piano", None)
+
+        valid = [inst for inst, _sc in cand.most_common(6) if inst in MT3_FULL_PLUS_GROUP_NAMES]
+        other_active = k < len(o_ck) and o_ck[k] >= mix_k - 16.0
+        if other_active and valid and set(valid) <= {"drums", "electric_bass", "acoustic_bass"}:
+            inst_group = None
+        else:
+            inst_group = instrument_group_from_names(valid) if valid else None
+
+        all_conditions.append(model._build_conditions(chunk, inst_group)[0])
+        seek_times.append(k * 5.0)
+
+    no_piano_allowed = [g for g in MT3_FULL_PLUS_GROUP_NAMES if g != "acoustic_piano"]
+    forbid_piano = torch.tensor(
+        model._tokenizer.forbidden_token_ids(no_piano_allowed),
+        device=model._device,
+        dtype=torch.long,
+    )
+
+    events_out: list = []
+    idx = 0
+    span_id = 0
+    while idx < num_chunks:
+        j = idx + 1
+        while j < num_chunks and p_abs_flags[j] == p_abs_flags[idx]:
+            j += 1
+        forbid = forbid_piano if p_abs_flags[idx] else None
+        span_conds = all_conditions[idx:j]
+        span_seeks = seek_times[idx:j]
+        bs = max(1, int(batch_size))
+        span_evs: list = []
+        while True:
+            try:
+                span_evs = []
+                for ev in decode_model_tokens(
+                    model._generate_token_stream(
+                        span_conds,
+                        span_seeks,
+                        batch_size=bs,
+                        max_gen_len=2000,
+                        use_sampling=False,
+                        temperature=1.0,
+                        cfg_coef=1.0,
+                        no_eos_is_ok=True,
+                        prelude_forcing=bool(prelude and bs == 1),
+                        beam_size=1,
+                        forbidden_tokens=forbid,
+                    ),
+                    model._tokenizer._vocab,
+                    model._instrument_for_program,
+                    frame_rate=model._tokenizer.frame_rate,
+                ):
+                    if isinstance(ev, ProgressEvent):
+                        done_g = min(num_chunks, idx + ev.completed)
+                        _emit(
+                            json_progress,
+                            0.30 + 0.44 * done_g / float(max(1, num_chunks)),
+                            f"MuScriptor {size_lbl} ({quant_lbl}) transcribing ({done_g}/{num_chunks} chunks)...",
+                        )
+                    else:
+                        if isinstance(ev, NoteStartEvent):
+                            ev.index += span_id * 1_000_000
+                        span_evs.append(ev)
+                break
+            except torch.cuda.OutOfMemoryError:
+                gc.collect()
+                torch.cuda.empty_cache()
+                if bs <= 1:
+                    raise
+                bs = max(1, bs // 2)
+                print(f"[union-guided] CUDA OOM -> retrying with batch_size={bs}", file=sys.stderr, flush=True)
+        events_out.extend(span_evs)
+        idx = j
+        span_id += 1
+
+    return events_out
 
 
 def _collect_masked(
@@ -2061,7 +2321,7 @@ def run_muscriptor(
             and dev != "cpu"
             and _find_ai_python(ai_python)
         ):
-            _emit(json_progress, 0.08, "Recognizing instruments across song (YourMT3+ neural guide)...")
+            _emit(json_progress, 0.08, "Analyzing stems & recognizing instruments (HTDemucs + YourMT3+)...")
             recog_manifest = _run_instrument_recognizer(wav_path, tmpd, device=device, ai_python=ai_python)
 
         size_lbl = {"large": "1.3B", "medium": "300M", "small": "100M"}.get(model_size, model_size)
@@ -2117,6 +2377,17 @@ def run_muscriptor(
 
                 if speed == "fast":
                     collected_events = _collect(model, wav_tensor, inst_filter, _auto_batch(4), False, main_cb)
+                elif recog_manifest and recog_manifest.get("chunk_prompts") and not inst_filter:
+                    collected_events = _collect_union_guided(
+                        model,
+                        wav_tensor,
+                        recog_manifest,
+                        1,
+                        True,
+                        json_progress=json_progress,
+                        size_lbl=size_lbl,
+                        quant_lbl=quant_lbl,
+                    )
                 else:
                     collected_events = _collect(model, wav_tensor, inst_filter, 1, True, main_cb)
 
