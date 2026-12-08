@@ -28,6 +28,13 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from ai_transcriber.mix_balance import (  # noqa: E402
+    MIX_PROFILES,
+    calibrate_multitrack_mix,
+    parse_role_gains_arg,
+    perceptual_note_db,
+    perceptual_stem_chunk_dbs,
+)
 from ai_transcriber.muscriptor_worker import (  # noqa: E402
     STYLE_CHOICES,
     _apply_playability_constraints,
@@ -129,6 +136,9 @@ class _HarmonicAnalyzer:
             b1 = max(b0 + 1, min(self.n_bins, kb + 2))
             tot += w * float(np.mean(np.max(self.mag[b0:b1, f0:f1], axis=0)))
         return 20.0 * math.log10(max(1e-7, tot))
+
+    def perceptual_db(self, pitch: int, start_sec: float, dur_sec: float = 0.09) -> float:
+        return perceptual_note_db(self.mag, TARGET_SR, self.n_fft, self.hop, pitch, start_sec, dur_sec)
 
 
 def _decode_mix_wav_44k(input_audio: str, out_wav: str) -> None:
@@ -246,6 +256,8 @@ def run_studio_hybrid(
     include_vocals: bool = False,
     separator: str = "auto",
     ai_python: Optional[str] = None,
+    mix_profile: str = "auto",
+    role_gains: Optional[str] = None,
     json_progress: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -474,8 +486,9 @@ def run_studio_hybrid(
                     e_mix = mix_analyzer.db(pitch, on, dur)
                     if e_mix < -55.0:
                         continue
-                    mel_dbs.append(e_mix)
-                    kept_pairs.append((on, on + dur, pitch, e_mix, raw_v))
+                    p_db = mix_analyzer.perceptual_db(pitch, on, dur)
+                    mel_dbs.append(p_db)
+                    kept_pairs.append((on, on + dur, pitch, p_db, raw_v))
                 if kept_pairs:
                     bass_sub_ratio = (
                         sum(1 for _on, _off, p, _db, _rv in kept_pairs if p < 28) / float(max(1, len(kept_pairs)))
@@ -495,7 +508,14 @@ def run_studio_hybrid(
         else:
             if drum_pairs:
                 owned_tracks.append(
-                    {"name": "Drum Kit", "program": 0, "is_drum": True, "origin": "drums", "pairs_sec": drum_pairs}
+                    {
+                        "name": "Drum Kit",
+                        "program": 0,
+                        "is_drum": True,
+                        "origin": "drums",
+                        "pairs_sec": drum_pairs,
+                        "pairs_db": [(on, off, p, float(v), v) for on, off, p, v in drum_pairs],
+                    }
                 )
 
             g_spec = {
@@ -545,7 +565,7 @@ def run_studio_hybrid(
                 )
                 if voc_active and 48 <= pitch <= 93 and e_voc >= -46.0 and e_voc >= max_accomp + 3.5:
                     if include_vocals:
-                        cal_db = 0.65 * e_voc + 0.35 * e_mix
+                        cal_db = 0.65 * analyzers["vocals"].perceptual_db(pitch, on, dur) + 0.35 * mix_analyzer.perceptual_db(pitch, on, dur)
                         mel_dbs.append(cal_db)
                         stem_buckets[("vocals", 53, "Lead Vocals")].append((on, on + dur, pitch, cal_db, raw_v))
                         novelty_by_pitch[pitch].append(on)
@@ -580,7 +600,9 @@ def run_studio_hybrid(
                 if e_win < -56.0 and e_mix < -51.0:
                     continue
 
-                cal_db = 0.65 * e_win + 0.35 * e_mix
+                p_win = analyzers[winner].perceptual_db(pitch, on, dur) if winner in analyzers else e_win
+                p_mix = mix_analyzer.perceptual_db(pitch, on, dur)
+                cal_db = 0.65 * p_win + 0.35 * p_mix
                 mel_dbs.append(cal_db)
                 novelty_by_pitch[pitch].append(on)
 
@@ -619,7 +641,7 @@ def run_studio_hybrid(
                 ) if any(sk in analyzers for sk in ("vocals", "guitar", "piano", "other")) else -120.0
                 if e_bass < e_other - 3.0:
                     continue
-                cal_db = 0.65 * e_bass + 0.35 * e_mix
+                cal_db = 0.65 * analyzers["bass"].perceptual_db(pitch, on, dur) + 0.35 * mix_analyzer.perceptual_db(pitch, on, dur)
                 mel_dbs.append(cal_db)
                 stem_buckets[("bass", 33, "Electric Bass")].append((on, on + dur, pitch, cal_db, 90))
                 novelty_by_pitch[pitch].append(on)
@@ -649,7 +671,7 @@ def run_studio_hybrid(
                 ) if any(sk in analyzers for sk in ("vocals", "bass", "piano", "other")) else -120.0
                 if e_gtr < e_other - 3.0:
                     continue
-                cal_db = 0.65 * e_gtr + 0.35 * e_mix
+                cal_db = 0.65 * analyzers["guitar"].perceptual_db(pitch, on, dur) + 0.35 * mix_analyzer.perceptual_db(pitch, on, dur)
                 mel_dbs.append(cal_db)
                 gp, gn = g_spec[guitar_timbres[ck]]
                 stem_buckets[("guitar", gp, gn)].append((on, on + dur, pitch, cal_db, 90))
@@ -691,33 +713,28 @@ def run_studio_hybrid(
                     }
                 )
 
-        # Calibrate integer velocities across all melodic tracks cleanly
-        if len(mel_dbs) >= 4:
-            lo_db, hi_db = [float(v) for v in np.percentile(mel_dbs, [10, 95])]
-            if (hi_db - lo_db) < 18.0:
-                mid = 0.5 * (lo_db + hi_db)
-                lo_db, hi_db = mid - 9.0, mid + 9.0
-        else:
-            lo_db, hi_db = -52.0, -20.0
-        span_db = max(1e-3, hi_db - lo_db)
-
+        # Perceptual multi-instrument mix calibration (per-track CC7, section CC11, balanced velocities)
+        stem_perc_chunks = {
+            sk: perceptual_stem_chunk_dbs(arr, TARGET_SR, CHUNK_SEC)
+            for sk, arr in stem_mono_16k.items()
+        }
         for trk in owned_tracks:
-            if trk["is_drum"]:
-                continue
-            prog_t = trk["program"]
-            if 32 <= prog_t <= 39:
-                lo_v, hi_v = 60, 106
-            elif (16 <= prog_t <= 23) or (48 <= prog_t <= 55) or (88 <= prog_t <= 95):
-                lo_v, hi_v = 40, 84
-            else:
-                lo_v, hi_v = 46, 110
-            cal_pairs = []
-            for on, off, p, dbv, raw_v in trk["pairs_db"]:
-                norm = max(0.0, min(1.0, (float(dbv) - lo_db) / span_db))
-                v_stft = lo_v + norm * (hi_v - lo_v)
-                vel = max(1, min(127, int(round(0.75 * v_stft + 0.25 * float(raw_v))))) if trk["origin"] == "other" else max(1, min(127, int(round(v_stft))))
-                cal_pairs.append((on, off, p, vel))
-            trk["pairs_sec"] = cal_pairs
+            if trk.get("is_drum") and "pairs_db" not in trk:
+                trk["pairs_db"] = [(on, off, p, float(v), v) for on, off, p, v in trk.get("pairs_sec", ())]
+            trk["pairs_sec_db"] = trk.get("pairs_db", [])
+
+        calibrate_multitrack_mix(
+            owned_tracks,
+            stem_perc_chunks=stem_perc_chunks,
+            chunk_sec=CHUNK_SEC,
+            mix_profile=mix_profile,
+            role_gains_db=parse_role_gains_arg(role_gains),
+        )
+        for trk in owned_tracks:
+            trk["pairs_sec"] = [
+                (on, off, p, vel)
+                for (on, off, p, _dbv, _rv), vel in zip(trk["pairs_sec_db"], trk["calibrated_vels"])
+            ]
 
         # Stage 4: Quantize timestamps onto Beat This! timeline, Playability, Style Palette & Export
         _emit(json_progress, 0.92, "Aligning Beat This! tempo grid & writing multi-track MIDI...")
@@ -769,6 +786,8 @@ def run_studio_hybrid(
                         "is_drum": trk["is_drum"],
                         "pairs": tick_pairs,
                         "bass_sub_ratio": trk.get("bass_sub_ratio", 0.0),
+                        "cc7": int(trk.get("cc7", 100)),
+                        "cc11_sec": list(trk.get("cc11_sec") or ()),
                     }
                 )
 
@@ -797,7 +816,15 @@ def run_studio_hybrid(
         total_notes = 0
         written_tracks = 0
 
-        def _emit_track(name: str, ch: int, prog: int, is_drum: bool, pairs: List[Tuple[int, int, int, int]]) -> None:
+        def _emit_track(
+            name: str,
+            ch: int,
+            prog: int,
+            is_drum: bool,
+            pairs: List[Tuple[int, int, int, int]],
+            cc7: int = 100,
+            cc11_sec: Optional[List[Tuple[float, int]]] = None,
+        ) -> None:
             nonlocal total_notes, written_tracks
             if not pairs:
                 return
@@ -805,10 +832,15 @@ def run_studio_hybrid(
             trk.append(mido.MetaMessage("track_name", name=name, time=0))
             if not is_drum:
                 trk.append(mido.Message("program_change", channel=ch, program=prog & 0x7F, time=0))
+            trk.append(mido.Message("control_change", channel=ch, control=7, value=max(1, min(127, int(cc7))), time=0))
             raw: List[Tuple[int, int, mido.Message]] = []
+            if cc11_sec:
+                for s_pt, c11_val in cc11_sec:
+                    tk_c = sec_to_tick(float(s_pt))
+                    raw.append((tk_c, 1, mido.Message("control_change", channel=ch, control=11, value=max(1, min(127, int(c11_val))), time=0)))
             for ts, te, p, vel in pairs:
                 total_notes += 1
-                raw.append((ts, 1, mido.Message("note_on", channel=ch, note=p, velocity=vel, time=0)))
+                raw.append((ts, 2, mido.Message("note_on", channel=ch, note=p, velocity=vel, time=0)))
                 raw.append((te, 0, mido.Message("note_off", channel=ch, note=p, velocity=0, time=0)))
             raw.sort(key=lambda x: (x[0], x[1]))
             pt_l = 0
@@ -821,8 +853,10 @@ def run_studio_hybrid(
             written_tracks += 1
 
         for t in note_tracks:
+            cc7_t = int(t.get("cc7", 100))
+            cc11_t = t.get("cc11_sec") or []
             if t["is_drum"]:
-                _emit_track("Drum Kit", 9, 0, True, t["pairs"])
+                _emit_track("Drum Kit", 9, 0, True, t["pairs"], cc7=cc7_t, cc11_sec=cc11_t)
                 continue
             ch = mel_channels[mel_i % len(mel_channels)]
             mel_i += 1
@@ -830,12 +864,29 @@ def run_studio_hybrid(
             if split_hands and prog <= 1:
                 rh = [p for p in t["pairs"] if p[2] >= 60]
                 lh = [p for p in t["pairs"] if p[2] < 60]
-                if rh:
-                    _emit_track("Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)", ch, prog, False, rh)
-                if lh:
-                    _emit_track("Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)", ch, prog, False, lh)
+                if rh and lh:
+                    ch_lh = mel_channels[mel_i % len(mel_channels)]
+                    mel_i += 1
+                    _emit_track(
+                        "Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)",
+                        ch, prog, False, rh, cc7=min(127, cc7_t + 4), cc11_sec=cc11_t,
+                    )
+                    _emit_track(
+                        "Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)",
+                        ch_lh, prog, False, lh, cc7=max(48, cc7_t - 6), cc11_sec=cc11_t,
+                    )
+                elif rh:
+                    _emit_track(
+                        "Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)",
+                        ch, prog, False, rh, cc7=cc7_t, cc11_sec=cc11_t,
+                    )
+                elif lh:
+                    _emit_track(
+                        "Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)",
+                        ch, prog, False, lh, cc7=cc7_t, cc11_sec=cc11_t,
+                    )
             else:
-                _emit_track(t["name"].title(), ch, prog, False, t["pairs"])
+                _emit_track(t["name"].title(), ch, prog, False, t["pairs"], cc7=cc7_t, cc11_sec=cc11_t)
 
         out_abs = os.path.abspath(output_midi)
         os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
@@ -887,6 +938,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--include-vocals", action="store_true", default=False)
     parser.add_argument("--separator", choices=["auto", "bs_roformer", "htdemucs", "off"], default="auto")
     parser.add_argument("--ai-python", default=None)
+    parser.add_argument("--mix-profile", choices=list(MIX_PROFILES), default="auto")
+    parser.add_argument("--role-gains", default=None, help="Optional per-role dB/% adjustments e.g. 'guitar=+3,strings_pad=-4'")
     parser.add_argument("--json-progress", action="store_true")
     args = parser.parse_args(argv)
 
@@ -902,6 +955,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_vocals=args.include_vocals,
             separator=args.separator,
             ai_python=args.ai_python,
+            mix_profile=args.mix_profile,
+            role_gains=args.role_gains,
             json_progress=args.json_progress,
         )
         return 0

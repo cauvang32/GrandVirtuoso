@@ -51,6 +51,8 @@ class MultiTrackTimeline(Gtk.Box):
         on_select_track: Optional[Callable[[int], None]] = None,
         on_reset_mix: Optional[Callable[[], None]] = None,
         on_export_all_tracks: Optional[Callable[[], None]] = None,
+        on_auto_balance: Optional[Callable[[], None]] = None,
+        on_save_mixed_midi: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_vexpand(True)
@@ -63,6 +65,8 @@ class MultiTrackTimeline(Gtk.Box):
         self._on_select_track = on_select_track
         self._on_reset_mix = on_reset_mix
         self._on_export_all = on_export_all_tracks
+        self._on_auto_balance = on_auto_balance
+        self._on_save_mixed = on_save_mixed_midi
 
         # Sequence data
         self._tracks: List[TrackInfo] = []
@@ -140,6 +144,18 @@ class MultiTrackTimeline(Gtk.Box):
         zoom_box.append(z_fit)
         zoom_box.append(z_in)
         bar.append(zoom_box)
+
+        auto_btn = Gtk.Button(label="Auto-Balance")
+        auto_btn.add_css_class("suggested-action")
+        auto_btn.set_tooltip_text("Automatically balance quiet leads/guitars vs loud pads, bass & drums")
+        auto_btn.connect("clicked", lambda _b: self._on_auto_balance and self._on_auto_balance())
+        bar.append(auto_btn)
+
+        save_mix_btn = Gtk.Button(label="Save Mix")
+        save_mix_btn.add_css_class("flat")
+        save_mix_btn.set_tooltip_text("Save customized instrument volumes & mutes into a new .mid file")
+        save_mix_btn.connect("clicked", lambda _b: self._on_save_mixed and self._on_save_mixed())
+        bar.append(save_mix_btn)
 
         reset_btn = Gtk.Button(label="Reset Mix")
         reset_btn.add_css_class("flat")
@@ -408,9 +424,13 @@ class MultiTrackTimeline(Gtk.Box):
                 self._on_toggle_solo(trk.index)
             return
         if self._in_rect(x, y, (g_rect[0] - 4.0, g_rect[1] - 4.0, g_rect[2] + 8.0, g_rect[3] + 8.0)):
+            if n_press == 2:
+                if self._on_set_gain:
+                    self._on_set_gain(trk.index, 1.0)
+                return
             frac = max(0.0, min(1.0, (x - g_rect[0]) / max(1.0, g_rect[2])))
             if self._on_set_gain:
-                self._on_set_gain(trk.index, round(frac * 1.5, 2))
+                self._on_set_gain(trk.index, round(frac * 2.0, 2))
             return
 
         if n_press == 2:
@@ -450,7 +470,7 @@ class MultiTrackTimeline(Gtk.Box):
             self._on_seek(self._x_to_time(cur_x))
         elif self._drag_mode == "gain" and self._drag_track is not None and self._on_set_gain:
             frac = max(0.0, min(1.0, (cur_x - self._drag_gain_x0) / max(1.0, self._drag_gain_w)))
-            self._on_set_gain(self._drag_track, round(frac * 1.5, 2))
+            self._on_set_gain(self._drag_track, round(frac * 2.0, 2))
 
     def _on_drag_end(self, _gest: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
         self._drag_mode = ""
@@ -633,7 +653,7 @@ class MultiTrackTimeline(Gtk.Box):
             inner_h = self.LANE_H - 12.0
             col_r, col_g, col_b = _hex_to_rgb(trk.color_hex)
             audible = self._is_track_audible(trk.index)
-            gain = max(0.15, min(1.5, self._track_gains.get(trk.index, 1.0)))
+            gain = max(0.15, min(2.0, self._track_gains.get(trk.index, 1.0)))
             dim = 1.0 if audible else 0.22
 
             i0 = max(0, bisect.bisect_left(starts, view_t0 - max_dur - 0.2))
@@ -770,20 +790,20 @@ class MultiTrackTimeline(Gtk.Box):
             cr.move_to(s_rect[0] + 7.5, s_rect[1] + 12.5)
             cr.show_text("S")
 
-            # Gain trough (0%..150%) + 100% reference tick
-            gain = max(0.0, min(1.5, self._track_gains.get(trk.index, 1.0)))
+            # Gain trough (0%..200%) + 100% centered reference tick
+            gain = max(0.0, min(2.0, self._track_gains.get(trk.index, 1.0)))
             gx, gy, gw, gh = g_rect
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
             _rounded_rect(cr, gx, gy + 2.0, gw, 5.0, 2.5)
             cr.fill()
 
-            fill_w = max(0.0, min(gw, gw * (gain / 1.5)))
+            fill_w = max(0.0, min(gw, gw * (gain / 2.0)))
             cr.set_source_rgba(col_r, col_g, col_b, 0.85 if audible else 0.30)
             _rounded_rect(cr, gx, gy + 2.0, fill_w, 5.0, 2.5)
             cr.fill()
 
-            # 100% reference marker (at 2/3 of 150% bar)
-            ref_x = gx + gw * (1.0 / 1.5)
+            # 100% reference marker (center of 0%..200% bar)
+            ref_x = gx + gw * 0.5
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.35)
             cr.set_line_width(1.0)
             cr.move_to(ref_x, gy + 0.5)

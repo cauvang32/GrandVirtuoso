@@ -98,6 +98,14 @@ struct SynthSession {
     int gm_sfont_id = -1;
     int piano_sfont_id = -1;
     bool piano_shares_gm = false;
+    bool piano_is_soft_master = false;
+
+    static bool is_soft_master_piano_path(const char* path) {
+        if (!path || path[0] == '\0') return false;
+        std::string low = path;
+        for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return (low.find("baldwin") != std::string::npos) || (low.find("balwin") != std::string::npos);
+    }
 
     bool init(FluidPulseABI* shared_abi) {
         abi = shared_abi;
@@ -143,6 +151,7 @@ struct SynthSession {
         }
         piano_sfont_id = -1;
         piano_shares_gm = false;
+        piano_is_soft_master = false;
 
         if (gm_sfont_id > 0) {
             abi->fluid_synth_sfunload(synth, gm_sfont_id, 0);
@@ -158,7 +167,10 @@ struct SynthSession {
                 piano_shares_gm = true;
             } else {
                 int id = abi->fluid_synth_sfload(synth, piano_path, 0);
-                if (id > 0) piano_sfont_id = id;
+                if (id > 0) {
+                    piano_sfont_id = id;
+                    piano_is_soft_master = is_soft_master_piano_path(piano_path);
+                }
             }
         }
         return (gm_sfont_id > 0 || piano_sfont_id > 0);
@@ -171,6 +183,7 @@ struct SynthSession {
         }
         piano_sfont_id = -1;
         piano_shares_gm = false;
+        piano_is_soft_master = false;
 
         if (gm_sfont_id > 0 && gm_path && std::strcmp(gm_path, piano_path) == 0) {
             piano_sfont_id = gm_sfont_id;
@@ -180,6 +193,7 @@ struct SynthSession {
         int id = abi->fluid_synth_sfload(synth, piano_path, 0);
         if (id > 0) {
             piano_sfont_id = id;
+            piano_is_soft_master = is_soft_master_piano_path(piano_path);
             return true;
         }
         return false;
@@ -195,14 +209,19 @@ struct SynthSession {
         if (was_shared) {
             piano_sfont_id = -1;
             piano_shares_gm = false;
+            piano_is_soft_master = false;
             if (piano_path && piano_path[0] != '\0') {
                 int pid = abi->fluid_synth_sfload(synth, piano_path, 0);
-                if (pid > 0) piano_sfont_id = pid;
+                if (pid > 0) {
+                    piano_sfont_id = pid;
+                    piano_is_soft_master = is_soft_master_piano_path(piano_path);
+                }
             }
         }
         if (piano_sfont_id > 0 && piano_path && std::strcmp(gm_path, piano_path) == 0) {
             gm_sfont_id = piano_sfont_id;
             piano_shares_gm = true;
+            piano_is_soft_master = false;
             return true;
         }
         int gid = abi->fluid_synth_sfload(synth, gm_path, 0);
@@ -255,11 +274,35 @@ struct SequencerState {
     std::array<int, GV_MIDI_CHANNELS> ch_prog{};
     std::array<int, GV_MIDI_CHANNELS> ch_bank{};
     std::array<bool, GV_MIDI_CHANNELS> ch_has_prog{};
+    std::array<uint8_t, GV_MIDI_CHANNELS> ch_cc7{};
+    std::array<int32_t, GV_MIDI_CHANNELS> ch_track{};
     std::array<bool, GV_MIDI_CHANNELS> ch_sustain{};
     bool any_sustain = false;
+    bool is_multitrack_gm = false;
 
     std::vector<NoteInstance> active_notes;
     uint32_t rng_state = 0x9E3779B9u;
+
+    void detect_multitrack_gm() {
+        std::array<bool, GV_MIDI_CHANNELS> seen_note_ch{};
+        int distinct_ch = 0;
+        bool has_drums = false;
+        bool has_non_piano_prog = false;
+        for (const auto& ev : events) {
+            uint8_t st = ev.status & 0xF0;
+            uint8_t ch = ev.status & 0x0F;
+            if (st == 0x90 && (ev.d2 & 0x7F) > 0) {
+                if (ch == 9) has_drums = true;
+                if (ch < GV_MIDI_CHANNELS && !seen_note_ch[ch]) {
+                    seen_note_ch[ch] = true;
+                    distinct_ch++;
+                }
+            } else if (st == 0xC0 && ch != 9) {
+                if ((ev.d1 & 0x7F) >= 6) has_non_piano_prog = true;
+            }
+        }
+        is_multitrack_gm = has_drums || has_non_piano_prog || (distinct_ch >= 2);
+    }
 
     void clear_active() {
         active_notes.clear();
@@ -271,6 +314,8 @@ struct SequencerState {
         ch_prog.fill(0);
         ch_bank.fill(0);
         ch_has_prog.fill(false);
+        ch_cc7.fill(100);
+        ch_track.fill(-1);
         clear_active();
         if (!sess.synth) return;
         for (int ch = 0; ch < GV_MIDI_CHANNELS; ++ch) {
@@ -408,11 +453,70 @@ static PluginRoutingProxy make_proxy(GvEngine* eng) {
     return p;
 }
 
+static float compute_channel_amp_gain(const SynthSession& sess, const SequencerState& seq,
+                                      const PluginRoutingProxy& proxy, int ch, int32_t track) {
+    int32_t eff_trk = (track >= 0) ? track : ((ch >= 0 && ch < GV_MIDI_CHANNELS) ? seq.ch_track[ch] : -1);
+    float g = (eff_trk >= 0) ? proxy.get_track_gain(eff_trk) : 1.0f;
+    if (eff_trk >= 0 && !proxy.is_track_audible(eff_trk)) {
+        return 0.0f;
+    }
+    if (!proxy.force_piano && seq.is_multitrack_gm && ch != 9 && ch >= 0 && ch < GV_MIDI_CHANNELS &&
+        sess.piano_is_soft_master && !sess.piano_shares_gm) {
+        int ov_p = proxy.get_track_program(eff_trk, static_cast<uint8_t>(ch));
+        int prog = (ov_p >= 0) ? ov_p : (seq.ch_has_prog[ch] ? seq.ch_prog[ch] : 0);
+        if (prog >= 0 && prog <= 1) {
+            g *= 1.78f;  // +5.0 dB makeup when soft-mastered Baldwin Piano plays alongside louder GM banks
+        }
+    }
+    return g;
+}
+
+static float sync_channel_cc7(SynthSession& sess, const SequencerState& seq,
+                              const PluginRoutingProxy& proxy, int ch, int32_t track) {
+    if (!sess.synth || !sess.abi || ch < 0 || ch >= GV_MIDI_CHANNELS) return 1.0f;
+    float amp = compute_channel_amp_gain(sess, seq, proxy, ch, track);
+    int base = static_cast<int>(seq.ch_cc7[ch]);
+    if (amp <= 0.005f || base <= 0) {
+        sess.abi->fluid_synth_cc(sess.synth, ch, 7, 0);
+        return 0.0f;
+    }
+    int eff = std::clamp(static_cast<int>(std::lround(static_cast<float>(base) * std::sqrt(amp))), 1, 127);
+    sess.abi->fluid_synth_cc(sess.synth, ch, 7, eff);
+    float ratio = static_cast<float>(eff) / static_cast<float>(base);
+    float achieved = ratio * ratio;
+    return (amp > achieved * 1.01f) ? (amp / std::max(0.01f, achieved)) : 1.0f;
+}
+
+static void refresh_live_mix_locked(GvEngine* eng) {
+    if (!eng->live_sess.synth) return;
+    auto proxy = make_proxy(eng);
+    for (int ch = 0; ch < GV_MIDI_CHANNELS; ++ch) {
+        if (eng->seq.ch_track[ch] >= 0) {
+            sync_channel_cc7(eng->live_sess, eng->seq, proxy, ch, eng->seq.ch_track[ch]);
+        }
+    }
+    for (size_t i = eng->seq.active_notes.size(); i > 0; --i) {
+        const auto& n = eng->seq.active_notes[i - 1];
+        if (!proxy.is_track_audible(n.track) || proxy.get_track_gain(n.track) <= 0.005f) {
+            PluginSlot* rel_slot = proxy.resolve_slot(n.track, n.channel);
+            if (rel_slot) {
+                rel_slot->push_note_off(n.channel, n.sounding_pitch);
+            } else {
+                eng->abi.fluid_synth_noteoff(eng->live_sess.synth, n.channel, n.sounding_pitch);
+            }
+            eng->seq.active_notes.erase(eng->seq.active_notes.begin() + (i - 1));
+        }
+    }
+}
+
 static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const GvMidiEvent& ev,
                                 const PluginRoutingProxy& proxy, bool notes_enabled) {
     uint8_t status_type = ev.status & 0xF0;
     uint8_t ch = ev.status & 0x0F;
     PluginSlot* slot = proxy.resolve_slot(ev.track, ch);
+    if (ev.track >= 0 && ch < GV_MIDI_CHANNELS) {
+        seq.ch_track[ch] = ev.track;
+    }
 
     switch (status_type) {
         case 0x90: {
@@ -440,12 +544,15 @@ static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const G
                 int sp = std::clamp(static_cast<int>(pitch) + tr, 0, 127);
                 uint8_t shaped_vel = apply_velocity_curve(
                     raw_vel, proxy.dsp_params.velocity_curve, proxy.dsp_params.humanize, seq.rng_state);
-                int gained = static_cast<int>(std::lround(static_cast<float>(shaped_vel) * tgain));
-                shaped_vel = static_cast<uint8_t>(std::clamp(gained, 1, 127));
 
                 if (slot) {
                     slot->push_note_on(ch, static_cast<uint8_t>(sp), shaped_vel);
                 } else {
+                    float res_g = sync_channel_cc7(sess, seq, proxy, ch, ev.track);
+                    if (res_g > 1.01f) {
+                        int gained = static_cast<int>(std::lround(static_cast<float>(shaped_vel) * res_g));
+                        shaped_vel = static_cast<uint8_t>(std::clamp(gained, 1, 127));
+                    }
                     sess.abi->fluid_synth_noteon(sess.synth, ch, sp, shaped_vel);
                 }
                 seq.active_notes.push_back(NoteInstance{
@@ -500,6 +607,12 @@ static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const G
             uint8_t val = ev.d2 & 0x7F;
             if (cc == 0) {
                 seq.ch_bank[ch] = val;
+            } else if (cc == 7) {
+                seq.ch_cc7[ch] = val;
+                if (!slot && ev.track >= 0) {
+                    sync_channel_cc7(sess, seq, proxy, ch, ev.track);
+                    break;
+                }
             } else if (cc == 64) {
                 seq.ch_sustain[ch] = (val >= 64);
                 seq.refresh_sustain_flag();
@@ -538,6 +651,7 @@ static void dispatch_midi_event(SynthSession& sess, SequencerState& seq, const G
             seq.ch_prog[ch] = prog;
             seq.ch_has_prog[ch] = true;
             sess.route_channel(ch, prog, seq.ch_bank[ch], true, proxy.force_piano);
+            sync_channel_cc7(sess, seq, proxy, ch, ev.track);
             break;
         }
         case 0xE0: {
@@ -618,6 +732,7 @@ static void update_telemetry(GvEngine* eng, float peak_l, float peak_r, float rm
 }
 
 static void sum_instrument_plugins(PluginSlot& global_inst, std::vector<TrackPluginEntry>& track_insts,
+                                   const PluginRoutingProxy& proxy,
                                    float* out_l, float* out_r, int frames,
                                    float* tmp_l, float* tmp_r) {
     if (global_inst.is_loaded()) {
@@ -630,9 +745,12 @@ static void sum_instrument_plugins(PluginSlot& global_inst, std::vector<TrackPlu
     for (auto& tp : track_insts) {
         if (tp.slot && tp.slot->is_loaded()) {
             tp.slot->process_instrument(tmp_l, tmp_r, frames);
-            for (int i = 0; i < frames; ++i) {
-                out_l[i] += tmp_l[i];
-                out_r[i] += tmp_r[i];
+            float g = proxy.is_track_audible(tp.track) ? proxy.get_track_gain(tp.track) : 0.0f;
+            if (g > 0.005f) {
+                for (int i = 0; i < frames; ++i) {
+                    out_l[i] += tmp_l[i] * g;
+                    out_r[i] += tmp_r[i] * g;
+                }
             }
         }
     }
@@ -710,7 +828,7 @@ static void audio_thread_main(GvEngine* eng) {
                         buf_l.data() + processed, 0, 1,
                         buf_r.data() + processed, 0, 1);
 
-                    sum_instrument_plugins(eng->global_inst, eng->track_insts,
+                    sum_instrument_plugins(eng->global_inst, eng->track_insts, proxy,
                                            buf_l.data() + processed, buf_r.data() + processed,
                                            chunk, plug_l.data(), plug_r.data());
 
@@ -991,6 +1109,7 @@ GV_API int gv_load_events(void* ctx, const GvMidiEvent* events, int count, doubl
     eng->seq.duration_sec = std::max(0.0, duration_sec);
     eng->seq.play_time = 0.0;
     eng->seq.next_idx = 0;
+    eng->seq.detect_multitrack_gm();
     eng->seq.reset_channels(eng->live_sess, eng->force_piano);
     reset_all_plugins(eng);
     eng->live_dsp.reset();
@@ -1081,6 +1200,7 @@ GV_API void gv_set_track_mute(void* ctx, int track, int muted) {
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->track_mute[track] = (muted != 0);
+    refresh_live_mix_locked(eng);
 }
 
 GV_API void gv_set_track_solo(void* ctx, int track, int soloed) {
@@ -1093,6 +1213,7 @@ GV_API void gv_set_track_solo(void* ctx, int track, int soloed) {
         if (s) { any = true; break; }
     }
     eng->any_solo = any;
+    refresh_live_mix_locked(eng);
 }
 
 GV_API void gv_set_track_gain(void* ctx, int track, float gain) {
@@ -1100,6 +1221,7 @@ GV_API void gv_set_track_gain(void* ctx, int track, float gain) {
     auto* eng = static_cast<GvEngine*>(ctx);
     std::lock_guard<std::mutex> lk(eng->mu);
     eng->track_gain[track] = std::clamp(gain, 0.0f, 2.0f);
+    refresh_live_mix_locked(eng);
 }
 
 GV_API void gv_set_track_program(void* ctx, int track, int program) {
@@ -1113,6 +1235,7 @@ GV_API void gv_set_track_program(void* ctx, int track, int program) {
     if (ov >= 0) {
         std::array<bool, GV_MIDI_CHANNELS> routed{};
         uint8_t prog_u8 = static_cast<uint8_t>(ov & 0x7F);
+        auto proxy = make_proxy(eng);
         for (const auto& ev : eng->seq.events) {
             if (ev.track != track) continue;
             uint8_t ch = ev.status & 0x0F;
@@ -1121,6 +1244,7 @@ GV_API void gv_set_track_program(void* ctx, int track, int program) {
             eng->seq.ch_prog[ch] = prog_u8;
             eng->seq.ch_has_prog[ch] = true;
             eng->live_sess.route_channel(ch, prog_u8, eng->seq.ch_bank[ch], true, eng->force_piano);
+            sync_channel_cc7(eng->live_sess, eng->seq, proxy, ch, track);
         }
     }
 }
@@ -1134,6 +1258,7 @@ GV_API void gv_clear_track_states(void* ctx) {
     eng->track_gain.fill(1.0f);
     eng->track_program.fill(-1);
     eng->any_solo = false;
+    refresh_live_mix_locked(eng);
 }
 
 GV_API void gv_set_dsp_params(void* ctx, const GvDspParams* params) {
@@ -1289,6 +1414,7 @@ GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sampl
     SequencerState off_seq;
     off_seq.events = std::move(events);
     off_seq.duration_sec = duration_sec;
+    off_seq.detect_multitrack_gm();
     off_seq.reset_channels(off_sess, force_piano);
 
     PluginRoutingProxy proxy;
@@ -1380,7 +1506,7 @@ GV_API int gv_render_wav(void* ctx, const char* out_wav_path, int bits_per_sampl
             buf_l.data(), 0, 1,
             buf_r.data(), 0, 1);
 
-        sum_instrument_plugins(off_global_inst, off_track_insts,
+        sum_instrument_plugins(off_global_inst, off_track_insts, proxy,
                                buf_l.data(), buf_r.data(),
                                GV_SUBBLOCK_FRAMES, plug_l.data(), plug_r.data());
 

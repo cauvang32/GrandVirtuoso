@@ -17,6 +17,17 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from ai_transcriber.mix_balance import (
+    MIX_PROFILES,
+    calibrate_multitrack_mix,
+    parse_role_gains_arg,
+    perceptual_note_db,
+)
+
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
@@ -869,6 +880,8 @@ def _reconstruct_midi_velocities_and_polish(
     playability: bool = True,
     style: str = "auto",
     dedup_cross_track: bool = False,
+    mix_profile: str = "auto",
+    role_gains: Optional[str] = None,
 ) -> Tuple[bytes, int, int, float]:
     """Add dynamic audio-driven note velocities, clean micro-glitches, and split piano hands."""
     import mido
@@ -949,16 +962,8 @@ def _reconstruct_midi_velocities_and_polish(
             energy = float(np.max(mag[b0:b1, f0:f1]))
             return 20.0 * math.log10(max(1e-7, energy))
         f0_hz = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
-        tot_e = 0.0
-        for mult, w in ((1.0, 1.0), (2.0, 0.65), (3.0, 0.35)):
-            hz = f0_hz * mult
-            if hz >= 0.48 * sr:
-                continue
-            kb = int(round(hz / hz_per_bin))
-            b0 = max(1, min(n_bins - 1, kb - 1))
-            b1 = max(b0 + 1, min(n_bins, kb + 2))
-            tot_e += w * float(np.mean(np.max(mag[b0:b1, f0:f1], axis=0)))
-        return 20.0 * math.log10(max(1e-7, tot_e))
+        _ = f0_hz
+        return perceptual_note_db(mag, sr, n_fft, hop, pitch, start_sec, 0.085)
 
     min_dur_sec = 0.020 if clean_level == "off" else (0.030 if clean_level == "balanced" else 0.045)
 
@@ -1048,38 +1053,23 @@ def _reconstruct_midi_velocities_and_polish(
                 }
             )
 
-    # Auto-calibrate dynamic velocity mapping using song-wide 10th..95th harmonic dB percentiles
-    mel_dbs = [x[3] for t in note_tracks if not t["is_drum"] for x in t["pairs"]]
-    drum_dbs = [x[3] for t in note_tracks if t["is_drum"] for x in t["pairs"]]
-
-    def _pct_bounds(vals: list, min_span: float, default_lo: float, default_hi: float) -> Tuple[float, float]:
-        if len(vals) < 4:
-            return default_lo, default_hi
-        lo, hi = [float(v) for v in np.percentile(vals, [10, 95])]
-        if (hi - lo) < min_span:
-            mid = 0.5 * (lo + hi)
-            lo, hi = mid - 0.5 * min_span, mid + 0.5 * min_span
-        return lo, hi
-
-    mel_lo, mel_hi = _pct_bounds(mel_dbs, 18.0, -56.0, -24.0)
-    drm_lo, drm_hi = _pct_bounds(drum_dbs, 16.0, -50.0, -18.0)
-
+    # Perceptual multi-instrument mix calibration (CC7 + equal-loudness balanced velocities)
     for t in note_tracks:
-        is_d = t["is_drum"]
-        prog_t = int(t["program"])
-        lo_db, hi_db = (drm_lo, drm_hi) if is_d else (mel_lo, mel_hi)
-        if is_d:
-            lo_v, hi_v = 52, 116
-        elif 32 <= prog_t <= 39:
-            lo_v, hi_v = 60, 104
-        elif (16 <= prog_t <= 23) or (48 <= prog_t <= 55) or (88 <= prog_t <= 95):
-            lo_v, hi_v = 38, 82
-        else:
-            lo_v, hi_v = 46, 108
-        span_db = max(1e-3, hi_db - lo_db)
-        t["pairs"] = [
-            (ts, te, p, max(1, min(127, int(round(lo_v + max(0.0, min(1.0, (float(dbv) - lo_db) / span_db)) * (hi_v - lo_v))))))
+        t["pairs_sec_db"] = [
+            (tick_to_sec(ts), tick_to_sec(te), int(p), float(dbv), 0)
             for ts, te, p, dbv in t["pairs"]
+        ]
+    calibrate_multitrack_mix(
+        note_tracks,
+        stem_perc_chunks=None,
+        chunk_sec=5.0,
+        mix_profile=mix_profile,
+        role_gains_db=parse_role_gains_arg(role_gains),
+    )
+    for t in note_tracks:
+        t["pairs"] = [
+            (ts, te, p, vel)
+            for (ts, te, p, _dbv), vel in zip(t["pairs"], t["calibrated_vels"])
         ]
 
     if playability:
@@ -1142,7 +1132,14 @@ def _reconstruct_midi_velocities_and_polish(
     total_notes = 0
     written_tracks = 0
 
-    def _emit_track(name: str, ch: int, prog: int, is_drum: bool, pairs: List[Tuple[int, int, int, int]]) -> None:
+    def _emit_track(
+        name: str,
+        ch: int,
+        prog: int,
+        is_drum: bool,
+        pairs: List[Tuple[int, int, int, int]],
+        cc7: int = 100,
+    ) -> None:
         nonlocal total_notes, written_tracks
         if not pairs:
             return
@@ -1150,6 +1147,7 @@ def _reconstruct_midi_velocities_and_polish(
         trk.append(mido.MetaMessage("track_name", name=name, time=0))
         if not is_drum:
             trk.append(mido.Message("program_change", channel=ch, program=prog & 0x7F, time=0))
+        trk.append(mido.Message("control_change", channel=ch, control=7, value=max(1, min(127, int(cc7))), time=0))
         raw: List[Tuple[int, int, mido.Message]] = []
         for ts, te, p, vel in pairs:
             total_notes += 1
@@ -1166,8 +1164,9 @@ def _reconstruct_midi_velocities_and_polish(
         written_tracks += 1
 
     for t in note_tracks:
+        cc7_t = int(t.get("cc7", 100))
         if t["is_drum"]:
-            _emit_track("Drum Kit", 9, 0, True, t["pairs"])
+            _emit_track("Drum Kit", 9, 0, True, t["pairs"], cc7=cc7_t)
             continue
         ch = mel_channels[mel_i % len(mel_channels)]
         mel_i += 1
@@ -1175,12 +1174,23 @@ def _reconstruct_midi_velocities_and_polish(
         if split_hands and prog <= 1:
             rh = [p for p in t["pairs"] if p[2] >= 60]
             lh = [p for p in t["pairs"] if p[2] < 60]
-            if rh:
-                _emit_track("Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)", ch, prog, False, rh)
-            if lh:
-                _emit_track("Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)", ch, prog, False, lh)
+            if rh and lh:
+                ch_lh = mel_channels[mel_i % len(mel_channels)]
+                mel_i += 1
+                _emit_track(
+                    "Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)",
+                    ch, prog, False, rh, cc7=min(127, cc7_t + 4),
+                )
+                _emit_track(
+                    "Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)",
+                    ch_lh, prog, False, lh, cc7=max(48, cc7_t - 6),
+                )
+            elif rh:
+                _emit_track("Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)", ch, prog, False, rh, cc7=cc7_t)
+            elif lh:
+                _emit_track("Piano Left Hand" if len(t["name"]) < 20 else f"{t['name']} (LH)", ch, prog, False, lh, cc7=cc7_t)
         else:
-            _emit_track(t["name"].title(), ch, prog, False, t["pairs"])
+            _emit_track(t["name"].title(), ch, prog, False, t["pairs"], cc7=cc7_t)
 
     buf = io.BytesIO()
     out_mid.save(file=buf)
@@ -2238,6 +2248,8 @@ def run_muscriptor(
     playability: bool = True,
     style: str = "auto",
     ai_python: Optional[str] = None,
+    mix_profile: str = "auto",
+    role_gains: Optional[str] = None,
 ) -> dict:
     t0 = time.perf_counter()
     if not output_midi:
@@ -2430,6 +2442,8 @@ def run_muscriptor(
                 playability=playability,
                 style=style,
                 dedup_cross_track=bool(used_6stem),
+                mix_profile=mix_profile,
+                role_gains=role_gains,
             )
             if bpm <= 20.0:
                 bpm = parsed_bpm
@@ -2502,6 +2516,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--split-hands", dest="split_hands", action="store_true", default=True)
     parser.add_argument("--no-split-hands", dest="split_hands", action="store_false")
     parser.add_argument("--hf-token", default=None, help="Optional Hugging Face read token")
+    parser.add_argument("--mix-profile", choices=list(MIX_PROFILES), default="auto")
+    parser.add_argument("--role-gains", default=None, help="Optional per-role dB/% adjustments")
     parser.add_argument("--json-progress", action="store_true")
     parser.add_argument("--check-auth", action="store_true")
 
@@ -2545,6 +2561,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             clean_level=args.clean,
             split_hands=args.split_hands,
             hf_token=args.hf_token,
+            mix_profile=args.mix_profile,
+            role_gains=args.role_gains,
             json_progress=args.json_progress,
         )
         return 0

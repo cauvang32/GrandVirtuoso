@@ -16,6 +16,11 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
+from ai_transcriber.mix_balance import (  # noqa: E402
+    MIX_PROFILE_LABELS,
+    classify_instrument_role,
+    compute_auto_balance_gains,
+)
 from .asset_manager import (  # noqa: E402
     ASSET_CATALOG,
     get_user_data_dir,
@@ -371,6 +376,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             on_select_track=self._select_track,
             on_reset_mix=self._reset_track_mix,
             on_export_all_tracks=self._on_export_all_tracks_midi,
+            on_auto_balance=self._on_auto_balance_mix,
+            on_save_mixed_midi=self._on_export_full_mix_midi,
         )
         self._visualizer = PianoVisualizer(
             on_note_on=self._engine.live_note_on,
@@ -557,6 +564,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         stack.add_titled(self._build_vst_banks_tab(), "vst", "VST & Banks")
         stack.add_titled(self._build_humanize_space_tab(), "space", "Humanize & EQ")
         stack.add_titled(self._build_tracks_tab(), "tracks", "Tracks")
+        self._inspector_stack = stack
         return box
 
     def _build_vst_banks_tab(self) -> Gtk.Widget:
@@ -1361,21 +1369,67 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             self._tracks_box.append(lbl)
             return
 
-        # Top FL-Studio batch export & reset actions
+        # Top Auto-Balance, Save Mix & FL-Studio export actions
         act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        exp_all_btn = Gtk.Button(label="Export All Tracks (FL)")
-        exp_all_btn.set_hexpand(True)
-        exp_all_btn.add_css_class("suggested-action")
-        exp_all_btn.set_tooltip_text("Export each musical instrument into its own .mid file for FL Studio")
-        exp_all_btn.connect("clicked", lambda _b: self._on_export_all_tracks_midi())
+        auto_bal_btn = Gtk.Button(label="Auto-Balance")
+        auto_bal_btn.set_hexpand(True)
+        auto_bal_btn.add_css_class("suggested-action")
+        auto_bal_btn.set_tooltip_text("Automatically bring quiet leads/guitars forward and tame loud pads/bass")
+        auto_bal_btn.connect("clicked", lambda _b: self._on_auto_balance_mix())
 
         save_mix_btn = Gtk.Button(label="Save Mix .mid")
         save_mix_btn.set_tooltip_text("Export customized Mute/Solo/Volume/Instrument mix as a .mid file")
         save_mix_btn.connect("clicked", lambda _b: self._on_export_full_mix_midi())
 
-        act_row.append(exp_all_btn)
+        exp_all_btn = Gtk.Button(label="Stems (FL)")
+        exp_all_btn.set_tooltip_text("Export each musical instrument into its own .mid file for FL Studio")
+        exp_all_btn.connect("clicked", lambda _b: self._on_export_all_tracks_midi())
+
+        reset_mix_btn = Gtk.Button(label="Reset")
+        reset_mix_btn.set_tooltip_text("Reset Mute/Solo and all instrument volumes to 100%")
+        reset_mix_btn.connect("clicked", lambda _b: self._reset_track_mix())
+
+        act_row.append(auto_bal_btn)
         act_row.append(save_mix_btn)
+        act_row.append(exp_all_btn)
+        act_row.append(reset_mix_btn)
         self._tracks_box.append(act_row)
+
+        # Collapsible Group Role Volume controls (0%..200%)
+        role_exp = Gtk.Expander(label="Group Volume by Instrument Role")
+        role_exp.set_expanded(False)
+        role_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        role_card.add_css_class("gv-track-card")
+        role_card.set_margin_top(4)
+        self._role_scales: List[Tuple[Tuple[str, ...], Gtk.Scale, Gtk.Label]] = []
+        role_specs = [
+            ("Lead & Guitars", ("guitar", "lead")),
+            ("Piano & Keys", ("piano",)),
+            ("Bass", ("bass",)),
+            ("Strings & Pads", ("strings_pad",)),
+            ("Drums", ("drums",)),
+        ]
+        for r_label, r_keys in role_specs:
+            rr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            rl = Gtk.Label(label=r_label)
+            rl.add_css_class("gv-song-meta")
+            rl.set_width_chars(14)
+            rl.set_halign(Gtk.Align.START)
+            r_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 2.0, 0.05)
+            r_sc.set_draw_value(False)
+            r_sc.set_hexpand(True)
+            r_sc.set_value(1.0)
+            r_vl = Gtk.Label(label="100%")
+            r_vl.add_css_class("gv-slider-value")
+            r_vl.set_width_chars(4)
+            r_sc.connect("value-changed", self._on_role_group_gain_changed, r_keys, r_vl)
+            rr.append(rl)
+            rr.append(r_sc)
+            rr.append(r_vl)
+            role_card.append(rr)
+            self._role_scales.append((r_keys, r_sc, r_vl))
+        role_exp.set_child(role_card)
+        self._tracks_box.append(role_exp)
 
         plugin_labels = ["Auto SoundFont"] + [p.display_name for p in self._inst_plugins]
         gm_labels = [f"{i:03d} {name}" for i, name in enumerate(GM_INSTRUMENTS)]
@@ -1435,13 +1489,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             card.append(exp_trk_btn)
             outer.append(card)
 
-            # Volume fader row (0%..150%)
+            # Volume fader row (0%..200%)
             vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             vol_row.add_css_class("gv-track-vol-row")
             vol_lbl_cap = Gtk.Label(label="Vol")
             vol_lbl_cap.add_css_class("gv-song-meta")
             cur_gain = self._track_gains.get(trk.index, 1.0)
-            gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.5, 0.05)
+            gain_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 2.0, 0.05)
             gain_scale.set_draw_value(False)
             gain_scale.set_hexpand(True)
             gain_scale.set_value(cur_gain)
@@ -1558,7 +1612,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         self._set_track_gain(trk_idx, float(scale.get_value()))
 
     def _set_track_gain(self, trk_idx: int, gain: float) -> None:
-        g = max(0.0, min(1.5, float(gain)))
+        g = max(0.0, min(2.0, float(gain)))
         self._track_gains[trk_idx] = g
         self._engine.set_track_gain(trk_idx, g)
         w = self._track_card_widgets.get(trk_idx)
@@ -1572,6 +1626,41 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             finally:
                 self._updating_ui = prev
         self._sync_track_visuals()
+
+    def _on_role_group_gain_changed(
+        self,
+        scale: Gtk.Scale,
+        role_keys: Tuple[str, ...],
+        val_lbl: Gtk.Label,
+    ) -> None:
+        if self._updating_ui or not self._current_midi:
+            return
+        g = max(0.0, min(2.0, float(scale.get_value())))
+        val_lbl.set_text(f"{int(round(g * 100))}%")
+        for trk in self._current_midi.tracks:
+            eff_prog = self._track_programs.get(trk.index, trk.program)
+            role = classify_instrument_role(eff_prog, trk.channel == 9, trk.name)
+            if role in role_keys:
+                self._set_track_gain(trk.index, g)
+
+    def _on_auto_balance_mix(self) -> None:
+        if not self._current_midi or not self._current_midi.tracks:
+            self._toast("Load a multi-track MIDI first before auto-balancing")
+            return
+        gains = compute_auto_balance_gains(self._current_midi)
+        if not gains:
+            return
+        for trk_idx, g in gains.items():
+            self._set_track_gain(trk_idx, g)
+        prev = self._updating_ui
+        self._updating_ui = True
+        try:
+            for _rk, sc, vl in getattr(self, "_role_scales", ()):
+                sc.set_value(1.0)
+                vl.set_text("100%")
+        finally:
+            self._updating_ui = prev
+        self._toast(f"Auto-balanced {len(gains)} tracks (leads forward, pads/bass tamed)")
 
     def _on_track_program_selected(self, dd: Gtk.DropDown, _pspec, trk_idx: int) -> None:
         if self._updating_ui:
@@ -1616,6 +1705,9 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 w["solo_btn"].set_active(False)
                 w["gain_scale"].set_value(1.0)
                 w["gain_lbl"].set_text("100%")
+            for _rk, sc, vl in getattr(self, "_role_scales", ()):
+                sc.set_value(1.0)
+                vl.set_text("100%")
         finally:
             self._updating_ui = prev
         self._sync_track_visuals()
@@ -3440,6 +3532,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         mus_style_dd = Gtk.DropDown.new_from_strings([s[0] for s in mus_styles])
         mus_style_row = _make_adv_row("Genre Palette", mus_style_dd)
 
+        mix_prof_dd = Gtk.DropDown.new_from_strings([m[0] for m in MIX_PROFILE_LABELS])
+        mix_prof_row = _make_adv_row(
+            "Instrument Mix",
+            mix_prof_dd,
+            tooltip="Target mix balance across Guitar, Piano, Lead, Bass, Drums, and Strings/Pads",
+        )
+
         mus_speeds = [
             ("Accurate (Best Notes)", "accurate"),
             ("Fast (~3× Faster)", "fast"),
@@ -3601,6 +3700,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_stem_row.set_visible(sel_mode == "muscriptor_full")
             mus_recover_row.set_visible(sel_mode == "muscriptor_full" and sel_stem != "6stem")
             mus_style_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
+            mix_prof_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
             mus_play_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
             ultra_voc_row.set_visible(is_ultra)
 
@@ -3684,6 +3784,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     dlg_need.present(self)
                     return
                 mus_style = mus_styles[int(mus_style_dd.get_selected())][1]
+                mix_prof = MIX_PROFILE_LABELS[int(mix_prof_dd.get_selected())][1]
                 mus_play = "on" if mus_play_sw.get_active() else "off"
                 cmd = [
                     cur_mus_py,
@@ -3692,6 +3793,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     out_p,
                     "--style",
                     mus_style,
+                    "--mix-profile",
+                    mix_prof,
                     "--playability",
                     mus_play,
                     "--clean",
@@ -3726,6 +3829,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 mus_quant = mus_quants[int(mus_quant_dd.get_selected())][1]
                 mus_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
                 mus_style = mus_styles[int(mus_style_dd.get_selected())][1]
+                mix_prof = MIX_PROFILE_LABELS[int(mix_prof_dd.get_selected())][1]
                 mus_recover = mus_recovers[int(mus_recover_dd.get_selected())][1]
                 mus_speed = mus_speeds[int(mus_speed_dd.get_selected())][1]
                 mus_play = "on" if mus_play_sw.get_active() else "off"
@@ -3743,6 +3847,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                     mus_stem,
                     "--style",
                     mus_style,
+                    "--mix-profile",
+                    mix_prof,
                     "--playability",
                     mus_play,
                     "--recover",
@@ -3821,6 +3927,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_quant_dd.set_sensitive(False)
             mus_stem_dd.set_sensitive(False)
             mus_style_dd.set_sensitive(False)
+            mix_prof_dd.set_sensitive(False)
             mus_recover_dd.set_sensitive(False)
             mus_speed_dd.set_sensitive(False)
             mus_play_sw.set_sensitive(False)
@@ -3880,6 +3987,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 sec = summary.get("elapsed_sec", 0.0)
                 dev = summary.get("device", "GPU")
                 self.open_external_files([mid_path])
+                if self._current_midi and len(self._current_midi.tracks) >= 2 and hasattr(self, "_inspector_stack"):
+                    self._inspector_stack.set_visible_child_name("tracks")
                 self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev})", timeout=5)
                 if also_sheet_sw.get_active():
                     auto_layout = None
@@ -3908,6 +4017,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 mus_quant_dd.set_sensitive(True)
                 mus_stem_dd.set_sensitive(True)
                 mus_style_dd.set_sensitive(True)
+                mix_prof_dd.set_sensitive(True)
                 mus_recover_dd.set_sensitive(True)
                 mus_speed_dd.set_sensitive(True)
                 mus_play_sw.set_sensitive(True)

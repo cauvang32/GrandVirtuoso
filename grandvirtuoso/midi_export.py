@@ -141,8 +141,23 @@ def _encode_note_track(
         raw.append((0, 1, bytes([0xC0 | ch, eff_prog & 0x7F])))
 
     has_prog_seen = False
+    has_cc7_seen = False
     note_count = 0
     g = max(0.0, min(2.0, float(gain)))
+
+    # Inspect original CC7 volume (default 100) so gains encode clean CC7 + residual velocity
+    orig_cc7 = [int(ev.d2) & 0x7F for ev in trk_events if (ev.status & 0xF0) == 0xB0 and ev.d1 == 7]
+    base_cc7 = int(orig_cc7[0]) if orig_cc7 else 100
+    eff_cc7 = base_cc7
+    vel_scale = 1.0
+    emit_scaled_cc7 = abs(g - 1.0) > 1e-3 and g > 0.005
+    if emit_scaled_cc7:
+        eff_cc7 = max(1, min(127, int(round(float(base_cc7) * math.sqrt(g)))))
+        ratio = eff_cc7 / float(max(1, base_cc7))
+        achieved = ratio * ratio
+        if g > achieved * 1.01:
+            vel_scale = g / max(0.01, achieved)
+        raw.append((0, 1, bytes([0xB0 | ch, 7, eff_cc7])))
 
     for ev in trk_events:
         st = ev.status & 0xF0
@@ -158,10 +173,10 @@ def _encode_note_track(
         elif st == 0xD0:
             raw.append((tick, 3, bytes([0xD0 | ev_ch, ev.d1 & 0x7F])))
         elif st == 0x90 and (ev.d2 & 0x7F) > 0:
-            scaled = int(round((ev.d2 & 0x7F) * g))
-            vel = max(1, min(127, scaled)) if g > 0.005 else 1
             if g <= 0.005:
                 continue
+            scaled = int(round((ev.d2 & 0x7F) * vel_scale))
+            vel = max(1, min(127, scaled))
             note_count += 1
             raw.append((tick, 4, bytes([0x90 | ev_ch, ev.d1 & 0x7F, vel])))
         elif st == 0x80 or (st == 0x90 and (ev.d2 & 0x7F) == 0):
@@ -169,7 +184,14 @@ def _encode_note_track(
                 continue
             raw.append((tick, 1, bytes([0x80 | ev_ch, ev.d1 & 0x7F, 0])))
         elif st in (0xB0, 0xE0, 0xA0):
-            raw.append((tick, 2, bytes([st | ev_ch, ev.d1 & 0x7F, ev.d2 & 0x7F])))
+            if st == 0xB0 and ev.d1 == 7 and emit_scaled_cc7:
+                if not has_cc7_seen and tick == 0:
+                    has_cc7_seen = True
+                    continue
+                scaled_c7 = max(1, min(127, int(round((ev.d2 & 0x7F) * math.sqrt(g)))))
+                raw.append((tick, 2, bytes([st | ev_ch, 7, scaled_c7])))
+            else:
+                raw.append((tick, 2, bytes([st | ev_ch, ev.d1 & 0x7F, ev.d2 & 0x7F])))
 
     return _finalize_mtrk(raw), note_count
 
