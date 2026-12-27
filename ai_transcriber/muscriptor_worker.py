@@ -518,8 +518,8 @@ def _apply_playability_constraints(
                 dedup.extend(merged)
             clamped = sorted(dedup, key=lambda x: (x[0], x[2]))
 
-        max_poly = 3 if is_dist else 4
-        max_span = 19 if is_dist else 24
+        max_poly = 4 if is_dist else 6
+        max_span = 21 if is_dist else 26
         out_g: List[Tuple[int, int, int, int]] = []
         i = 0
         while i < len(clamped):
@@ -594,18 +594,18 @@ def _apply_playability_constraints(
             while i < len(cleaned) and (tick_to_sec(cleaned[i][0]) - t0_s) <= 0.030:
                 cluster.append(cleaned[i])
                 i += 1
-            if len(cluster) <= 8:
+            if len(cluster) <= 10:
                 out_p.extend(cluster)
                 continue
             lh = [x for x in cluster if x[2] < 60]
             rh = [x for x in cluster if x[2] >= 60]
-            if len(lh) > 4:
+            if len(lh) > 5:
                 lowest = min(lh, key=lambda x: (x[2], -x[3]))
-                rest_l = sorted((x for x in lh if id(x) != id(lowest)), key=lambda x: -x[3])[:3]
+                rest_l = sorted((x for x in lh if id(x) != id(lowest)), key=lambda x: -x[3])[:4]
                 lh = [lowest] + rest_l
-            if len(rh) > 4:
+            if len(rh) > 5:
                 highest = max(rh, key=lambda x: (x[2], x[3]))
-                rest_r = sorted((x for x in rh if id(x) != id(highest)), key=lambda x: -x[3])[:3]
+                rest_r = sorted((x for x in rh if id(x) != id(highest)), key=lambda x: -x[3])[:4]
                 rh = [highest] + rest_r
             out_p.extend(lh + rh)
         out_p.sort(key=lambda x: (x[0], x[2]))
@@ -643,21 +643,15 @@ def _apply_style_palette(
         return sum(max(0.0, tick_to_sec(te) - tick_to_sec(ts)) for ts, te, _p, _v in t_dict["pairs"])
 
     mel_tracks = [t for t in note_tracks if not t["is_drum"]]
-    substantial = [t for t in mel_tracks if len(t["pairs"]) >= 30 or _tot_dur(t) >= 8.0]
-    min_keep = 0
-    if len(mel_tracks) >= 6:
-        min_keep = 15
-    elif len(mel_tracks) >= 4 and len(substantial) >= 2:
-        min_keep = 12
-    elif len(substantial) >= 2:
-        min_keep = 6
+    substantial = [t for t in mel_tracks if len(t["pairs"]) >= 24 or _tot_dur(t) >= 6.0]
+    min_keep = 6 if (len(mel_tracks) >= 4 and len(substantial) >= 2) else 0
     if min_keep > 0:
         note_tracks = [
             t
             for t in note_tracks
             if t["is_drum"]
             or len(t["pairs"]) >= min_keep
-            or (int(t["program"]) >= 40 and len(t["pairs"]) >= 6 and _tot_dur(t) >= 2.5)
+            or _tot_dur(t) >= 2.0
         ]
 
     st = (style or "auto").strip().lower()
@@ -687,6 +681,16 @@ def _apply_style_palette(
         pairs = t["pairs"]
         med_p = statistics.median(x[2] for x in pairs)
         sub_ratio = float(t.get("bass_sub_ratio", 0.0))
+
+        # Canonicalize harsh/wrong default GM programs across all styles
+        if prog == 44:
+            prog, name = 48, "String Ensemble 1"
+        elif prog == 80 and st != "chiptune":
+            prog, name = 81, "Synth Lead"
+        elif prog == 72 and med_p <= 84.0:
+            prog, name = 73, "Flute"
+        elif prog == 88:
+            prog, name = 89, "Warm Synth Pad"
 
         if st in ("auto", "standard"):
             if 32 <= prog <= 39 and sub_ratio >= 0.30:
@@ -819,10 +823,27 @@ def _apply_style_palette(
     for key in ordered_keys:
         merged_map[key]["pairs"].sort(key=lambda x: (x[0], x[2]))
     merged_res = [merged_map[k] for k in ordered_keys]
-    if len([t for t in merged_res if not t["is_drum"]]) > 10:
-        drums_t = [t for t in merged_res if t["is_drum"]]
-        mel_sorted = sorted((t for t in merged_res if not t["is_drum"]), key=lambda x: len(x["pairs"]), reverse=True)[:10]
-        return mel_sorted + drums_t
+    mel_res = [t for t in merged_res if not t["is_drum"]]
+    drums_t = [t for t in merged_res if t["is_drum"]]
+    if len(mel_res) > 14:
+        # Merge smallest overflow tracks into closest family/largest melodic track instead of dropping notes
+        mel_res.sort(key=lambda x: len(x["pairs"]), reverse=True)
+        kept = mel_res[:14]
+        for extra in mel_res[14:]:
+            e_prog = int(extra["program"])
+            parent = next(
+                (
+                    k for k in kept
+                    if (32 <= e_prog <= 39 and 32 <= int(k["program"]) <= 39)
+                    or (24 <= e_prog <= 31 and 24 <= int(k["program"]) <= 31)
+                    or (e_prog <= 7 and int(k["program"]) <= 7)
+                    or (40 <= e_prog <= 55 and 40 <= int(k["program"]) <= 55)
+                ),
+                kept[0],
+            )
+            parent["pairs"].extend(extra["pairs"])
+            parent["pairs"].sort(key=lambda x: (x[0], x[2]))
+        return kept + drums_t
     return merged_res
 
 
@@ -1128,6 +1149,8 @@ def _reconstruct_midi_velocities_and_polish(
     out_mid.tracks.append(m_trk)
 
     mel_channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    mel_only_n = sum(1 for t in note_tracks if not t["is_drum"])
+    can_split_piano_ch = mel_only_n < len(mel_channels)
     mel_i = 0
     total_notes = 0
     written_tracks = 0
@@ -1175,8 +1198,9 @@ def _reconstruct_midi_velocities_and_polish(
             rh = [p for p in t["pairs"] if p[2] >= 60]
             lh = [p for p in t["pairs"] if p[2] < 60]
             if rh and lh:
-                ch_lh = mel_channels[mel_i % len(mel_channels)]
-                mel_i += 1
+                ch_lh = mel_channels[mel_i % len(mel_channels)] if can_split_piano_ch else ch
+                if can_split_piano_ch:
+                    mel_i += 1
                 _emit_track(
                     "Piano Right Hand" if len(t["name"]) < 20 else f"{t['name']} (RH)",
                     ch, prog, False, rh, cc7=min(127, cc7_t + 4),
@@ -1611,7 +1635,7 @@ def _recover_missed_instruments(
             if len(ck_set) >= min_miss_chunks
         ]
         ranked_cands.sort(key=lambda x: (-x[0], -x[1]))
-        chosen: List[Tuple[str, List[int]]] = [(inst, chs) for _p, _sc, inst, chs in ranked_cands[:4]]
+        chosen: List[Tuple[str, List[int]]] = [(inst, chs) for _p, _sc, inst, chs in ranked_cands[:6]]
 
         print(
             f"[recover-hybrid] base={dict(base_count)} targets={[(i, len(c)) for i, c in chosen]}",
@@ -1946,7 +1970,7 @@ def _collect_union_guided(
             cand.pop("acoustic_piano", None)
             cand.pop("electric_piano", None)
 
-        valid = [inst for inst, _sc in cand.most_common(6) if inst in MT3_FULL_PLUS_GROUP_NAMES]
+        valid = [inst for inst, _sc in cand.most_common(8) if inst in MT3_FULL_PLUS_GROUP_NAMES]
         other_active = k < len(o_ck) and o_ck[k] >= mix_k - 16.0
         if other_active and valid and set(valid) <= {"drums", "electric_bass", "acoustic_bass"}:
             inst_group = None

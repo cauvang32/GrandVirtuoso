@@ -105,6 +105,24 @@ def map_gm_to_muscriptor_group(program: int, is_drum: bool) -> Optional[str]:
         return "synth_lead"
     if 88 <= p <= 95:
         return "synth_pad"
+    if p in (98, 100, 103):
+        return "synth_lead"
+    if 96 <= p <= 103:
+        return "synth_pad"
+    if p in (104, 105, 106):
+        return "acoustic_guitar"
+    if p == 107:
+        return "orchestral_harp"
+    if p == 108:
+        return "chromatic_percussion"
+    if p in (109, 111):
+        return "oboe"
+    if p == 110:
+        return "violin"
+    if 112 <= p <= 115:
+        return "chromatic_percussion"
+    if 116 <= p <= 119:
+        return "timpani"
     return None
 
 
@@ -320,7 +338,7 @@ def analyze_instruments(
 
     chunk_prompts: List[List[str]] = []
     for k in range(num_chunks):
-        ranked = sorted(smoothed_active[k].items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ranked = sorted(smoothed_active[k].items(), key=lambda kv: (-kv[1], kv[0]))[:8]
         chunk_prompts.append([inst for inst, _score in ranked])
 
     out_chunk_counts: List[Dict[str, int]] = []

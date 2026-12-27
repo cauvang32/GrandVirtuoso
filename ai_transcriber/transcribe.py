@@ -65,6 +65,7 @@ def run_transcription(
 
     _emit(json_progress, 0.12, f"Analyzing beat & tempo on {dev_lbl}...")
     bpm = 0.0
+    beat_grid = None
     if not profile["is_cpu"]:
         try:
             from sheet_engraver.beat_tracker import track_beats_cuda
@@ -72,8 +73,10 @@ def run_transcription(
             grid = track_beats_cuda(input_audio, device=device)
             if grid.avg_bpm > 20.0:
                 bpm = float(grid.avg_bpm)
+                beat_grid = grid
         except Exception:
             bpm = 0.0
+            beat_grid = None
     if bpm <= 20.0:
         mono = 0.5 * (audio_stereo[:, 0] + audio_stereo[:, 1])
         bpm = estimate_bpm(mono, sr)
@@ -132,7 +135,7 @@ def run_transcription(
     for st in stems:
         st.notes = clean_notes(st.notes, clean_level=clean_level, is_drum=st.is_drum, program=st.program)
 
-    total_notes = write_midi_file(output_midi, stems, bpm=bpm, split_hands=split_hands)
+    total_notes = write_midi_file(output_midi, stems, bpm=bpm, split_hands=split_hands, beat_grid=beat_grid)
     elapsed = time.perf_counter() - t0
 
     summary = {

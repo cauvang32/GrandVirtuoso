@@ -13,6 +13,7 @@ from .arranger import arrange_to_instrument, compute_active_windows, extract_top
 from .gpu_info import clear_accelerator_cache, resolve_compute_profile
 from .instruments import (
     TARGET_BY_KEY,
+    TARGET_INSTRUMENTS,
     arrange_melody_to_target,
     compute_stem_acoustic_profile,
     consolidate_scattered_tracks,
@@ -873,7 +874,7 @@ def transcribe_yourmt3_multi(
     if progress_cb:
         progress_cb(0.84, "Parsing tracks & reconstructing acoustic velocities from audio...")
     reconstruct_velocities_from_audio(stems, audio_stereo, sr)
-    return consolidate_scattered_tracks(stems, max_melodic_tracks=8)
+    return consolidate_scattered_tracks(stems, max_melodic_tracks=12)
 
 
 def _merge_stems_by_program(stems: List[StemTranscription]) -> List[StemTranscription]:
@@ -1220,12 +1221,9 @@ def transcribe_ultra_multi(
 
     # Determine which HTDemucs_ft stems are required
     need_drums = (target_set is None) or arrange_to_target or ("drums" in target_set)
-    need_bass = (target_set is None) or arrange_to_target or ("bass" in target_set) or ("synth_bass" in target_set)
+    need_bass = (target_set is None) or arrange_to_target or bool(target_set & {"bass", "acoustic_bass", "synth_bass", "contrabass"})
     need_vocals = (target_set is None) or arrange_to_target or ("vocals" in target_set) or ("choir" in target_set)
-    other_keys = {
-        "piano", "electric_piano", "organ", "chromatic_perc", "acoustic_guitar", "electric_guitar",
-        "strings", "harp", "brass", "reeds", "winds", "synth_lead", "synth_pad",
-    }
+    other_keys = {s.key for s in TARGET_INSTRUMENTS if s.primary_stem in ("piano", "guitar", "other")}
     need_other = (target_set is None) or arrange_to_target or bool(target_set & other_keys)
 
     if progress_cb:
@@ -1421,7 +1419,7 @@ def transcribe_ultra_multi(
         progress_cb(0.90, "Polishing & organizing multi-instrument tracks...")
 
     if target_set is None:
-        return consolidate_scattered_tracks(merged, max_melodic_tracks=7)
+        return consolidate_scattered_tracks(merged, max_melodic_tracks=12)
 
     matched = [s for s in merged if program_to_instrument_key(s.program, s.is_drum) in target_set]
     if arrange_to_target and targets is not None:
@@ -1586,8 +1584,10 @@ def transcribe_arranged_target(
 
     # Run Transkun v2 on drumless instrumental mix whenever chordal voicing / pedal is helpful
     chordal_keys = {
-        "piano", "electric_piano", "organ", "chromatic_perc",
-        "acoustic_guitar", "electric_guitar", "strings", "harp", "synth_pad", "choir",
+        "piano", "electric_piano", "harpsichord_clav", "organ", "accordion_harmonica",
+        "chromatic_perc", "mallet_perc", "acoustic_guitar", "clean_guitar", "electric_guitar",
+        "world_plucked", "strings", "synth_strings", "viola_cello", "harp", "synth_pad",
+        "synth_fx", "choir",
     }
     transkun_notes: List[NoteEvent] = []
     transkun_pedals: List[PedalEvent] = []
@@ -1620,16 +1620,19 @@ def transcribe_arranged_target(
             )
         )
     elif len(melodic_targets) >= 2:
-        has_bass_target = any(k in melodic_targets for k in ("bass", "synth_bass"))
+        has_bass_target = any(k in melodic_targets for k in ("bass", "acoustic_bass", "synth_bass", "contrabass"))
         has_vocal_target = any(k in melodic_targets for k in ("vocals", "choir"))
-        lead_targets = [t for t in melodic_targets if t in ("synth_lead", "winds", "reeds", "brass")]
+        lead_targets = [
+            t for t in melodic_targets
+            if t in ("synth_lead", "winds", "ethnic_winds", "reeds", "woodwind_reeds", "brass", "trumpet", "low_brass", "violin")
+        ]
         chord_targets = [t for t in melodic_targets if t in chordal_keys]
         dedicated_lead_covers_melody = has_vocal_target and len(vocal_notes) >= 8
 
         chord_lead_assigned = False
         for tkey in melodic_targets:
             spec = TARGET_BY_KEY[tkey]
-            if tkey in ("bass", "synth_bass"):
+            if tkey in ("bass", "acoustic_bass", "synth_bass", "contrabass"):
                 out_stems.append(
                     arrange_to_instrument(
                         spec=spec,

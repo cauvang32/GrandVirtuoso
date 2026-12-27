@@ -16,6 +16,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
+from ai_transcriber.instruments import (  # noqa: E402
+    INSTRUMENT_PRESETS,
+    TARGET_INSTRUMENTS,
+)
 from ai_transcriber.mix_balance import (  # noqa: E402
     MIX_PROFILE_LABELS,
     classify_instrument_role,
@@ -3288,6 +3292,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
 
         # AI Mode dropdown + live description
         modes = [
+            ("Full Song — Studio Mastering (De-Reverb + Dettato + MuScriptor 1.3B)", "studio_mastering"),
             ("Full Song — Studio Ultra (BS-RoFormer 6-Stem + Dettato v2)", "studio_ultra"),
             ("Full Song — MuScriptor 1.3B (Alternative Multi-Instrument)", "muscriptor_full"),
             ("Solo Piano — Studio Accuracy (Transkun v2)", "solo"),
@@ -3297,7 +3302,8 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             ("Legacy Full Song (HTDemucs + YourMT3+)", "multi"),
         ]
         mode_hints = {
-            "studio_ultra": "Highest-accuracy full-song AI (BS-RoFormer 6-stem + Dettato v2 + Beat This!). No HF token needed.",
+            "studio_mastering": "Flagship mastering pipeline: De-Reverb + BS-RoFormer 6-Stem (or Mega 53-Stem) + Dettato v2 + MuScriptor 1.3B + Transkun v2 + CC10 Pan + Pitch Bend.",
+            "studio_ultra": "High-speed full-song AI (BS-RoFormer 6-stem + Dettato v2 + Beat This!). No HF token needed.",
             "muscriptor_full": "Hybrid multi-instrument AI (YourMT3+ instrument recognition + MuScriptor 1.3B) for full songs.",
             "solo": "Studio-grade accuracy (~95%+) specifically for solo piano audio.",
             "muscriptor_solo": "Best for isolated single-instrument recordings (guitar, violin, flute, bass, vocals).",
@@ -3560,11 +3566,66 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             tooltip="Clamp Bass E1–G4, cap Guitar chords to 3–4 notes, smooth String legato",
         )
 
-        ultra_voc_sw = Gtk.Switch(active=False)
+        ultra_voc_modes = [
+            ("Rescue Solo Leads Only (Recommended)", "leads-only"),
+            ("Include Lead Vocals + Solos", "full"),
+            ("Off (Pure Accompaniment)", "off"),
+        ]
+        ultra_voc_dd = Gtk.DropDown.new_from_strings([v[0] for v in ultra_voc_modes])
         ultra_voc_row = _make_adv_row(
-            "Include Vocals",
-            ultra_voc_sw,
-            tooltip="Also transcribe Lead Vocals stem into MIDI (off keeps pure instrumental tracks clean)",
+            "Lead Vocals",
+            ultra_voc_dd,
+            tooltip="Rescue sax/violin/synth solos leaked into vocals stem, include full singing vocals, or exclude vocals",
+        )
+
+        ultra_drum_kits = [
+            ("Auto (Match Song Style)", "auto"),
+            ("Standard Kit", "standard"),
+            ("Room Kit", "room"),
+            ("Power / Rock Kit", "power"),
+            ("Electronic Kit", "electronic"),
+            ("TR-808 / 909 Kit", "808"),
+            ("Jazz Kit", "jazz"),
+            ("Brush Kit", "brush"),
+            ("Orchestra Kit", "orchestra"),
+        ]
+        ultra_drum_dd = Gtk.DropDown.new_from_strings([d[0] for d in ultra_drum_kits])
+        ultra_drum_row = _make_adv_row(
+            "Drum Kit",
+            ultra_drum_dd,
+            tooltip="GM/GS Drum Kit preset on Channel 9 (or Auto based on song style)",
+        )
+
+        ultra_sep_modes = [
+            ("BS-RoFormer 6-Stem (Fast Default)", "auto"),
+            ("Mega 53-Stem (Max Instruments on `other`)", "mega_53"),
+            ("HTDemucs 6-Stem (Fallback)", "htdemucs"),
+            ("Off (Zero Separator)", "off"),
+        ]
+        ultra_sep_dd = Gtk.DropDown.new_from_strings([s[0] for s in ultra_sep_modes])
+        ultra_sep_row = _make_adv_row(
+            "Separator",
+            ultra_sep_dd,
+            tooltip="BS-RoFormer 6-stem or Mega 53-stem CPU-accumulated separation on `other` for sax/violin/brass/flute isolation",
+        )
+
+        ultra_derev_modes = [
+            ("Auto (Clean Wet Reverb Tail)", "auto"),
+            ("Force De-Reverb On", "on"),
+            ("Off (Dry Original)", "off"),
+        ]
+        ultra_derev_dd = Gtk.DropDown.new_from_strings([r[0] for r in ultra_derev_modes])
+        ultra_derev_row = _make_adv_row(
+            "De-Reverb",
+            ultra_derev_dd,
+            tooltip="Neural BS-RoFormer De-Reverb before stem separation to sharpen reverb-blurred note offsets",
+        )
+
+        ultra_pb_sw = Gtk.Switch(active=True)
+        ultra_pb_row = _make_adv_row(
+            "Pitch Bend",
+            ultra_pb_sw,
+            tooltip="Continuous 0xE0 vibrato & slide pitch-bend extraction via torchfcpe on expressive solo leads",
         )
 
         hw_modes = [
@@ -3605,27 +3666,13 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         t_hdr.set_halign(Gtk.Align.START)
         target_box.append(t_hdr)
 
-        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        target_items = [
-            ("piano", "Grand Piano"),
-            ("electric_piano", "Electric Piano"),
-            ("organ", "Organ / Accordion"),
-            ("chromatic_perc", "Bells / Mallets"),
-            ("acoustic_guitar", "Acoustic Guitar"),
-            ("electric_guitar", "Electric Guitar"),
-            ("bass", "Electric Bass"),
-            ("synth_bass", "Synth Bass"),
-            ("strings", "Strings / Orch."),
-            ("harp", "Harp / Plucked"),
-            ("brass", "Brass / Horns"),
-            ("reeds", "Sax / Reeds"),
-            ("winds", "Flute / Winds"),
-            ("synth_lead", "Synth Lead"),
-            ("synth_pad", "Synth Pad"),
-            ("vocals", "Lead Vocals"),
-            ("choir", "Choir / Backing"),
-            ("drums", "Drum Kit"),
-        ]
+        preset_row = Gtk.FlowBox()
+        preset_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        preset_row.set_column_spacing(4)
+        preset_row.set_row_spacing(4)
+        preset_row.set_max_children_per_line(7)
+
+        target_items = [(spec.key, spec.short_label) for spec in TARGET_INSTRUMENTS]
         target_checks: Dict[str, Gtk.CheckButton] = {}
         t_grid = Gtk.Grid(row_spacing=4, column_spacing=8)
         for idx, (ikey, ilabel) in enumerate(target_items):
@@ -3633,6 +3680,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             cb.set_active(ikey == "piano")
             target_checks[ikey] = cb
             t_grid.attach(cb, idx % 3, idx // 3, 1, 1)
+
+        t_scroll = Gtk.ScrolledWindow()
+        t_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        t_scroll.set_propagate_natural_height(True)
+        t_scroll.set_max_content_height(180)
+        t_scroll.set_child(t_grid)
 
         def _apply_preset(keys: List[str]) -> None:
             auto_inst_sw.set_active(False)
@@ -3646,18 +3699,19 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
         preset_row.append(auto_btn)
 
         for p_lbl, p_keys in [
-            ("Piano", ["piano"]),
-            ("Electronic", ["synth_lead", "synth_pad", "electric_piano", "synth_bass", "chromatic_perc", "drums"]),
-            ("Band", ["piano", "organ", "acoustic_guitar", "electric_guitar", "bass", "vocals", "drums"]),
-            ("Orchestra", ["piano", "strings", "harp", "brass", "reeds", "winds", "chromatic_perc", "choir", "drums"]),
-            ("All", [k for k, _ in target_items]),
+            ("Piano", INSTRUMENT_PRESETS["piano"]),
+            ("Electronic", INSTRUMENT_PRESETS["electronic"]),
+            ("Band", INSTRUMENT_PRESETS["band"]),
+            ("Orchestra", INSTRUMENT_PRESETS["orchestra"]),
+            ("Folk / World", INSTRUMENT_PRESETS["folk_world"]),
+            ("All", INSTRUMENT_PRESETS["all"]),
         ]:
             pb = Gtk.Button(label=p_lbl)
             pb.connect("clicked", lambda _b, ks=p_keys: _apply_preset(ks))
             preset_row.append(pb)
 
         target_box.append(preset_row)
-        target_box.append(t_grid)
+        target_box.append(t_scroll)
 
         arr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         arr_lbl = Gtk.Label(label="Arrange full song cover onto chosen instrument(s) (off = extract original stem only)")
@@ -3689,7 +3743,7 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             sel_mode = modes[int(mode_dd.get_selected())][1]
             sel_stem = mus_stems[int(mus_stem_dd.get_selected())][1]
             is_mus = sel_mode in ("muscriptor_full", "muscriptor_solo")
-            is_ultra = sel_mode == "studio_ultra"
+            is_ultra = sel_mode in ("studio_mastering", "studio_ultra")
             mode_hint_lbl.set_text(mode_hints.get(sel_mode, ""))
             target_box.set_visible(sel_mode == "target")
             solo_inst_row.set_visible(sel_mode == "muscriptor_solo")
@@ -3703,6 +3757,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mix_prof_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
             mus_play_row.set_visible(is_ultra or sel_mode == "muscriptor_full")
             ultra_voc_row.set_visible(is_ultra)
+            ultra_drum_row.set_visible(is_ultra)
+            ultra_sep_row.set_visible(is_ultra)
+            ultra_derev_row.set_visible(is_ultra)
+            ultra_pb_row.set_visible(is_ultra)
+            ultra_pb_sw.set_active(sel_mode == "studio_mastering")
 
         mode_dd.connect("notify::selected", _on_mode_changed)
         mus_stem_dd.connect("notify::selected", _on_mode_changed)
@@ -3766,12 +3825,12 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             clean_val = clean_modes[int(clean_dd.get_selected())][1]
             hw_val = hw_modes[int(hw_dd.get_selected())][1]
 
-            if mode_val == "studio_ultra":
+            if mode_val in ("studio_mastering", "studio_ultra"):
                 cur_mus_py = resolve_muscriptor_python()
                 if not cur_mus_py:
                     dlg.close()
                     dlg_need = Adw.AlertDialog(
-                        heading="Studio Ultra AI Runtime Not Installed",
+                        heading="Studio Mastering / Ultra AI Runtime Not Installed",
                         body="Install 'Studio Ultra + MuScriptor 1.3B Multi-Instrument AI Engine' in Setup Manager to use this pipeline.",
                     )
                     dlg_need.add_response("cancel", "Cancel")
@@ -3786,25 +3845,41 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 mus_style = mus_styles[int(mus_style_dd.get_selected())][1]
                 mix_prof = MIX_PROFILE_LABELS[int(mix_prof_dd.get_selected())][1]
                 mus_play = "on" if mus_play_sw.get_active() else "off"
+                voc_mode = ultra_voc_modes[int(ultra_voc_dd.get_selected())][1]
+                drum_kit_val = ultra_drum_kits[int(ultra_drum_dd.get_selected())][1]
+                sep_val = ultra_sep_modes[int(ultra_sep_dd.get_selected())][1]
+                derev_val = ultra_derev_modes[int(ultra_derev_dd.get_selected())][1]
+                pb_val = "on" if ultra_pb_sw.get_active() else "off"
+                quality_val = "mastering" if mode_val == "studio_mastering" else "ultra"
                 cmd = [
                     cur_mus_py,
                     STUDIO_HYBRID_WORKER,
                     audio_p,
                     out_p,
+                    "--quality",
+                    quality_val,
+                    "--separator",
+                    sep_val,
+                    "--dereverb",
+                    derev_val,
+                    "--pitch-bend",
+                    pb_val,
                     "--style",
                     mus_style,
                     "--mix-profile",
                     mix_prof,
                     "--playability",
                     mus_play,
+                    "--vocals-mode",
+                    voc_mode,
+                    "--drum-kit",
+                    drum_kit_val,
                     "--clean",
                     clean_val,
                     "--device",
                     hw_val,
                     "--json-progress",
                 ]
-                if ultra_voc_sw.get_active():
-                    cmd.append("--include-vocals")
                 cur_ai_for_stem = resolve_ai_python()
                 if cur_ai_for_stem:
                     cmd.extend(["--ai-python", cur_ai_for_stem])
@@ -3931,7 +4006,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
             mus_recover_dd.set_sensitive(False)
             mus_speed_dd.set_sensitive(False)
             mus_play_sw.set_sensitive(False)
-            ultra_voc_sw.set_sensitive(False)
+            ultra_voc_dd.set_sensitive(False)
+            ultra_drum_dd.set_sensitive(False)
+            ultra_sep_dd.set_sensitive(False)
+            ultra_derev_dd.set_sensitive(False)
+            ultra_pb_sw.set_sensitive(False)
             solo_inst_dd.set_sensitive(False)
             stage_lbl.set_visible(True)
             prog_bar.set_visible(True)
@@ -3989,7 +4068,26 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 self.open_external_files([mid_path])
                 if self._current_midi and len(self._current_midi.tracks) >= 2 and hasattr(self, "_inspector_stack"):
                     self._inspector_stack.set_visible_child_name("tracks")
-                self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev})", timeout=5)
+
+                # Disable Force Piano automatically when opening a newly transcribed multi-instrument arrangement
+                force_note = ""
+                if self._force_piano and self._current_midi:
+                    is_multi = (
+                        mode_val in ("studio_mastering", "studio_ultra", "muscriptor_full", "multi")
+                        or any(t.channel == 9 or t.program >= 2 for t in self._current_midi.tracks)
+                    )
+                    if is_multi:
+                        self._force_piano = False
+                        self._updating_ui = True
+                        self._force_switch.set_active(False)
+                        self._updating_ui = False
+                        self._engine.set_force_piano(False)
+                        self._reload_events_with_humanizer(preserve_pos=False)
+                        self._rebuild_tracks_panel(self._current_midi)
+                        self._save_settings()
+                        force_note = " • Force Piano turned off for full-band playback"
+
+                self._toast(f"AI Transcribed {notes_n} notes in {sec}s ({dev}){force_note}", timeout=6)
                 if also_sheet_sw.get_active():
                     auto_layout = None
                     if mode_val == "muscriptor_solo":
@@ -4021,7 +4119,11 @@ class GrandVirtuosoWindow(Adw.ApplicationWindow):
                 mus_recover_dd.set_sensitive(True)
                 mus_speed_dd.set_sensitive(True)
                 mus_play_sw.set_sensitive(True)
-                ultra_voc_sw.set_sensitive(True)
+                ultra_voc_dd.set_sensitive(True)
+                ultra_drum_dd.set_sensitive(True)
+                ultra_sep_dd.set_sensitive(True)
+                ultra_derev_dd.set_sensitive(True)
+                ultra_pb_sw.set_sensitive(True)
                 solo_inst_dd.set_sensitive(True)
                 stage_lbl.set_text(f"Error: {err}")
                 self._toast(f"Transcription failed: {err}", timeout=6)

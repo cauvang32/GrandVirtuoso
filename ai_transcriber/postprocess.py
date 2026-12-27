@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
-import mido
 import numpy as np
+
+if TYPE_CHECKING:
+    import mido
 
 
 @dataclass
@@ -330,14 +332,20 @@ def _build_track(
     pedals: List[PedalEvent],
     tempo_us: int,
     ticks_per_beat: int,
+    sec_to_tick_fn=None,
 ) -> mido.MidiTrack:
+    import mido
+
     trk = mido.MidiTrack()
     trk.append(mido.MetaMessage("track_name", name=name, time=0))
-    trk.append(mido.Message("program_change", channel=channel, program=program, time=0))
+    if channel != 9 or program > 0:
+        trk.append(mido.Message("program_change", channel=channel, program=program & 0x7F, time=0))
 
     raw_msgs: List[Tuple[int, int, mido.Message]] = []  # (tick, order, msg)
 
     def sec_to_tick(sec: float) -> int:
+        if sec_to_tick_fn is not None:
+            return max(0, int(sec_to_tick_fn(max(0.0, sec))))
         return max(0, int(round(mido.second2tick(max(0.0, sec), ticks_per_beat, tempo_us))))
 
     for p in pedals:
@@ -644,35 +652,101 @@ def refine_stems_with_cqt(
         st.notes = final_list
 
 
+def _build_beatgrid_tempo_map(beat_grid, ticks_per_beat: int):
+    """Build variable set_tempo events and exact sec_to_tick converter from BeatGrid."""
+    bt = [float(x) for x in getattr(beat_grid, "beat_times", ())]
+    if len(bt) < 4:
+        return None
+    segs: List[Tuple[int, float, int]] = []  # (start_tick, start_sec, tempo_us)
+    dt0 = max(0.20, min(1.50, bt[1] - bt[0]))
+    us0 = int(round(dt0 * 1_000_000.0))
+    cur_tick = 0
+    cur_sec = 0.0
+    if bt[0] > 0.005:
+        segs.append((0, 0.0, us0))
+        cur_tick = max(1, int(round((bt[0] / dt0) * ticks_per_beat)))
+        cur_sec = bt[0]
+    for i in range(len(bt) - 1):
+        dt = max(0.20, min(1.50, bt[i + 1] - bt[i]))
+        us = int(round(dt * 1_000_000.0))
+        segs.append((cur_tick, cur_sec, us))
+        cur_tick += ticks_per_beat
+        cur_sec += dt
+
+    tempo_changes: List[Tuple[int, int]] = []
+    prev_us = -1
+    for tk, _sc, us in segs:
+        if prev_us < 0 or abs(us - prev_us) >= 1500:
+            tempo_changes.append((tk, us))
+            prev_us = us
+
+    import bisect
+
+    seg_secs = [s[1] for s in segs]
+
+    def sec_to_tick(sec: float) -> int:
+        s = max(0.0, float(sec))
+        idx = max(0, bisect.bisect_right(seg_secs, s) - 1)
+        st_tk, st_sec, us = segs[idx]
+        beats = (s - st_sec) / (us / 1_000_000.0)
+        return max(0, int(round(st_tk + beats * ticks_per_beat)))
+
+    ts_num = int(getattr(beat_grid, "time_sig_num", 4) or 4)
+    ts_den = int(getattr(beat_grid, "time_sig_den", 4) or 4)
+    return tempo_changes, sec_to_tick, ts_num, ts_den
+
+
 def write_midi_file(
     out_path: str,
     stems: List[StemTranscription],
     bpm: float = 120.0,
     split_hands: bool = True,
+    beat_grid=None,
 ) -> int:
     """Write cleaned StemTranscriptions to a Standard MIDI File (Format 1, 480 PPQ). Returns note count."""
+    import mido
+
     ticks_per_beat = 480
     tempo_us = mido.bpm2tempo(max(30.0, min(260.0, bpm)))
+    tmap = _build_beatgrid_tempo_map(beat_grid, ticks_per_beat) if beat_grid is not None else None
 
     mid = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
 
     # Meta tempo track
     meta_trk = mido.MidiTrack()
-    meta_trk.append(mido.MetaMessage("set_tempo", tempo=tempo_us, time=0))
-    meta_trk.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    if tmap is not None:
+        tempo_changes, sec_to_tick_fn, ts_num, ts_den = tmap
+        meta_trk.append(mido.MetaMessage("time_signature", numerator=ts_num, denominator=ts_den, time=0))
+        prev_tk = 0
+        for tk, us in tempo_changes:
+            meta_trk.append(mido.MetaMessage("set_tempo", tempo=int(us), time=max(0, tk - prev_tk)))
+            prev_tk = tk
+    else:
+        sec_to_tick_fn = None
+        meta_trk.append(mido.MetaMessage("set_tempo", tempo=tempo_us, time=0))
+        meta_trk.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
     meta_trk.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta_trk)
 
     melodic_channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    active_stems = [st for st in stems if st.notes]
+    # Keep melodic channel count within 15 so distinct programs never collide
+    mel_stems = [st for st in active_stems if not st.is_drum]
+    drm_stems = [st for st in active_stems if st.is_drum]
+    while len(mel_stems) > len(melodic_channels):
+        smallest = min(mel_stems, key=lambda s: len(s.notes))
+        mel_stems.remove(smallest)
+        parent = max(mel_stems, key=lambda s: len(s.notes))
+        parent.notes.extend(smallest.notes)
+        parent.notes.sort(key=lambda n: (n.start, n.pitch))
+
     mel_idx = 0
     total_notes = 0
-    for st in stems:
-        if not st.notes:
-            continue
+    for st in (mel_stems + drm_stems):
         total_notes += len(st.notes)
         if st.is_drum:
             mid.tracks.append(
-                _build_track(st.name or "Drum Kit", 9, 0, st.notes, [], tempo_us, ticks_per_beat)
+                _build_track(st.name or "Drum Kit", 9, st.program, st.notes, [], tempo_us, ticks_per_beat, sec_to_tick_fn=sec_to_tick_fn)
             )
             continue
 
@@ -684,17 +758,17 @@ def write_midi_file(
             lh_name = "Piano Left Hand" if st.program <= 1 else f"{st.name} (LH)"
             if rh:
                 mid.tracks.append(
-                    _build_track(rh_name, ch, st.program, rh, st.pedals, tempo_us, ticks_per_beat)
+                    _build_track(rh_name, ch, st.program, rh, st.pedals, tempo_us, ticks_per_beat, sec_to_tick_fn=sec_to_tick_fn)
                 )
             if lh:
                 # Avoid duplicate pedals if RH already holds them; keep CC64 on LH only if RH was empty
                 lh_pedals = [] if rh else st.pedals
                 mid.tracks.append(
-                    _build_track(lh_name, ch, st.program, lh, lh_pedals, tempo_us, ticks_per_beat)
+                    _build_track(lh_name, ch, st.program, lh, lh_pedals, tempo_us, ticks_per_beat, sec_to_tick_fn=sec_to_tick_fn)
                 )
         else:
             mid.tracks.append(
-                _build_track(st.name, ch, st.program, st.notes, st.pedals, tempo_us, ticks_per_beat)
+                _build_track(st.name, ch, st.program, st.notes, st.pedals, tempo_us, ticks_per_beat, sec_to_tick_fn=sec_to_tick_fn)
             )
 
     mid.save(out_path)

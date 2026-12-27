@@ -768,7 +768,7 @@ def _install_muscriptor_runtime(
         raise InterruptedError("Installation cancelled by user")
 
     if progress_cb:
-        progress_cb(0.75, "Installing Studio Ultra (BS-RoFormer 6-Stem + Dettato v2) + MuScriptor 1.3B...")
+        progress_cb(0.75, "Installing Studio Mastering / Ultra (BS-RoFormer + Dettato v2 + torchfcpe) + MuScriptor 1.3B...")
     _run_checked(
         [
             uv_bin,
@@ -779,11 +779,12 @@ def _install_muscriptor_runtime(
             "muscriptor",
             "dettato",
             "bs-roformer-infer @ git+https://github.com/openmirlab/bs-roformer-infer.git",
+            "torchfcpe",
         ],
-        "Studio Ultra + MuScriptor install",
+        "Studio Mastering / Ultra + MuScriptor install",
     )
     if progress_cb:
-        progress_cb(1.0, "Studio Ultra + MuScriptor 1.3B engine installed!")
+        progress_cb(1.0, "Studio Mastering / Ultra + MuScriptor 1.3B engine installed!")
     return venv_py
 
 
